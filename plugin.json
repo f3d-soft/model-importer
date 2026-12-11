@@ -1,0 +1,43 @@
+{
+  "id": "model-importer",
+  "name": "Model Importer",
+  "version": "0.3.1",
+  "description": "Opens Fusion 360 designs (.f3d, .f3z), Alibre Design parts (.ad_prt) and STEP files (.step, .stp) from File > Open, rebuilt as editable features where it can.",
+  "capabilities": [
+    "formats@0.2",
+    "evaluate@0.2"
+  ],
+  "runtime": {
+    "module": "model-importer.wasm",
+    "entries": [
+      {
+        "name": "open",
+        "kind": "importer",
+        "effect": "open",
+        "extensions": [
+          "f3d",
+          "f3z",
+          "ad_prt",
+          "step",
+          "stp"
+        ],
+        "label": "Fusion, Alibre or STEP, rebuilt as features",
+        "file_first": true,
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      }
+    ],
+    "limits": {
+      "fuel": 1000000000000,
+      "memory_mib": 1024,
+      "deadline_ms": 300000,
+      "host_calls": 200000
+    },
+    "commands": [],
+    "permissions": {
+      "clock": true
+    }
+  }
+}

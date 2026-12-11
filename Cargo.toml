@@ -1,0 +1,40 @@
+[package]
+name = "model-importer"
+description = "Model Importer: a SolidCraft importer that opens Fusion 360 designs (.f3d, .f3z), Alibre Design parts (.ad_prt) and STEP files (.step, .stp) from File > Open"
+version = "0.3.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+wit-bindgen = "0.36"
+serde_json = "1"
+getrandom = "0.4"
+sha2 = "0.10"
+crc32fast = "1"
+miniz_oxide = "0.8"
+# cadmpeg, as the app links it (pinned to one commit), with its Fusion and STEP codecs.
+# An importer may be up to 64 MiB, so the full cadmpeg fits without slimming.
+cadmpeg-registry = { git = "https://github.com/cadmpeg/cadmpeg", rev = "42ddd90995bd1dbf9e169943a276c0e1c2e933b0", default-features = false, features = ["f3d", "step", "alibre", "sat"] }
+cadmpeg-core = { git = "https://github.com/cadmpeg/cadmpeg", rev = "42ddd90995bd1dbf9e169943a276c0e1c2e933b0" }
+cadmpeg-ir = { git = "https://github.com/cadmpeg/cadmpeg", rev = "42ddd90995bd1dbf9e169943a276c0e1c2e933b0" }
+cadmpeg-container = { git = "https://github.com/cadmpeg/cadmpeg", rev = "42ddd90995bd1dbf9e169943a276c0e1c2e933b0" }
+cadmpeg-measure = { git = "https://github.com/cadmpeg/cadmpeg", rev = "42ddd90995bd1dbf9e169943a276c0e1c2e933b0" }
+cadmpeg-tessellate = { git = "https://github.com/cadmpeg/cadmpeg", rev = "42ddd90995bd1dbf9e169943a276c0e1c2e933b0" }
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]
+
+[patch.crates-io]
+# getrandom without its browser backend (see vendor/getrandom): the plugin has no JavaScript
+getrandom = { path = "vendor/getrandom" }
+

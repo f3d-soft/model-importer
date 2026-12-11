@@ -1,0 +1,53 @@
+# Model Importer for SolidCraft
+
+![cover](docs/cover.png)
+
+Opens **Fusion 360 designs** (`.f3d`, `.f3z`) and **Alibre Design parts** (`.ad_prt`) from SolidCraft's
+File > Open, and rebuilds each body as **native, editable SolidCraft features** wherever it can:
+sketches, extrudes, revolves, holes with their counterbores, threads, fillets, chamfers and patterns,
+instead of a plain imported solid.
+
+## What it does
+
+1. Reads the file with [cadmpeg](https://github.com/cadmpeg/cadmpeg) and opens it as an Import, as
+   SolidCraft opens a STEP file.
+2. Works out each body's stock (a block at any angle, a turned profile, stacked plate sections) and
+   its features, and writes them into the design as SolidCraft features.
+3. Checks every rebuilt body with a test build in SolidCraft before the design opens: volume, size,
+   centre of mass and faces. A body that does not check stays imported, with the reason in the
+   import report.
+
+Assemblies are rebuilt part by part: each part once where its component draws it, then placed where
+the assembly puts it. Hidden bodies are left out, as Fusion shows the design. Alibre parts come in at
+their true size whatever unit they were saved in.
+
+It gives itself about two minutes; bodies not rebuilt by then stay imported, so a large design still
+opens.
+
+## STEP files
+
+The plugin also reads STEP files, but SolidCraft's File > Open always reads a `.step` or `.stp` with
+its own reader, so for STEP files it is reached only by naming it (a command script or an AI agent:
+`file.import` with the format `model-importer.open`). To rebuild STEP files, use the desktop app
+[Fusion to SolidCraft](https://github.com/f3d-soft/fusion-to-solidcraft), which converts many files at
+a time.
+
+## Permissions
+
+- **Clock**: to keep to its time budget.
+- It runs SolidCraft's test builds of its own result (`evaluate`), in a private session apart from
+  your designs and files. It has no network access and reads only the file you open.
+
+Needs SolidCraft 0.60.1 or newer, on Windows, macOS or Linux (it is a WebAssembly plugin).
+
+## Building
+
+    sh build.sh
+
+makes `dist/model-importer-<version>.zip` (Rust with the `wasm32-unknown-unknown` target and
+[wasm-tools](https://github.com/bytecodealliance/wasm-tools)). The recogniser in `src/shared` is the
+one in Fusion to SolidCraft.
+
+## Licence
+
+Apache-2.0. See LICENSE and NOTICE.

@@ -1,0 +1,4 @@
+# The plugin runs without a browser or WASI: getrandom (which zip pulls in, for writing
+# encrypted archives) uses the plugin's own source (see lib.rs), and so no JavaScript imports.
+[target.wasm32-unknown-unknown]
+rustflags = ['--cfg', 'getrandom_backend="custom"']

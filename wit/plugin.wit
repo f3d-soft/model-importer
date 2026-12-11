@@ -1,0 +1,61 @@
+// The part of SolidCraft's plugin interface (craft:plugin@0.2.0, crates/craft-plugin/wit/
+// plugin.wit in SolidCraft 0.60.1) an importer uses: world importer-plugin.
+package craft:plugin@0.2.0;
+
+interface types {
+    type json = string;
+    record command-failure { command: string, reason: string }
+    record field-failure { field: string, reason: string }
+    variant plugin-error {
+        permission-denied(string),
+        command-failed(command-failure),
+        limit-exceeded(string),
+        invalid-manifest(field-failure),
+        invalid-input(field-failure),
+        trap(string),
+        cancelled,
+        unsupported(string),
+    }
+}
+interface log {
+    enum level { debug, info, warn, error }
+    log: func(level: level, message: string);
+}
+interface control {
+    progress: func(fraction: f32, message: string);
+    cancelled: func() -> bool;
+}
+interface clock {
+    now: func() -> u64;
+}
+interface source {
+    use types.{plugin-error};
+    record file-info { name: string, size: u64 }
+    read: func(path: string, offset: u64, len: u32) -> result<list<u8>, plugin-error>;
+    size: func(path: string) -> result<option<u64>, plugin-error>;
+    resolve: func(path: string) -> result<option<string>, plugin-error>;
+}
+interface design {
+    use types.{plugin-error};
+    write: func(bytes: list<u8>) -> result<_, plugin-error>;
+}
+interface evaluate {
+    use types.{json, plugin-error};
+    stage: func(bytes: list<u8>) -> result<_, plugin-error>;
+    run: func(command: string, args: json) -> result<json, plugin-error>;
+    reset: func();
+}
+interface importer {
+    use types.{json, plugin-error};
+    use source.{file-info};
+    import-file: func(entry: string, file: file-info, options: json) -> result<json, plugin-error>;
+}
+world importer-plugin {
+    import log;
+    import control;
+    import clock;
+    import source;
+    import design;
+    import evaluate;
+    export importer;
+}

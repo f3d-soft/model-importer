@@ -1,0 +1,17 @@
+Model Importer for SolidCraft
+Copyright 2026 f3d-soft
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Written with Claude Code (Anthropic's AI coding assistant, Claude Opus).
+
+This product includes software developed as part of cadmpeg
+(https://github.com/cadmpeg/cadmpeg), licensed under the Apache License,
+Version 2.0, linked in as the crates cadmpeg-registry, cadmpeg-core,
+cadmpeg-ir, cadmpeg-container, cadmpeg-measure and cadmpeg-tessellate
+(pinned in Cargo.toml).
+
+vendor/getrandom is getrandom (https://github.com/rust-random/getrandom,
+MIT or Apache-2.0) without its browser backend.
+
+Other Rust crates are each under their own licence (see Cargo.lock).
