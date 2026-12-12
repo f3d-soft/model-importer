@@ -7357,3 +7357,14 @@ fn circle_cross(c1: [f64; 2], r1: f64, c2: [f64; 2], r2: f64) -> Vec<[f64; 2]> {
     let (mx, my) = (c1[0] + a * dx / d, c1[1] + a * dy / d);
     vec![[mx - h * dy / d, my + h * dx / d], [mx + h * dy / d, my - h * dx / d]]
 }
+
+/// How far the rebuild's box may stand off the original's along world axis `k` (0, 1, 2): a
+/// modelled thread's helix may stand out across its axis (`loose`), but along it the part's
+/// length must hold (`tight`), unless another thread runs across that axis.
+pub fn box_tol(plan: &Plan, k: usize, loose: f64, tight: f64) -> f64 {
+    if plan.thread_radii.is_empty() || plan.thread_radii.iter().all(|(d, _, _)| d[k].abs() > 0.99) {
+        tight
+    } else {
+        loose
+    }
+}

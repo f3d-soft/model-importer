@@ -178,3 +178,8 @@ fn streams(b: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     }
     Some(out)
 }
+
+/// The compound file's streams, for the probes in importer/examples.
+pub fn streams_pub(b: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    streams(b)
+}

@@ -70,6 +70,25 @@ pub fn load(bytes: Vec<u8>) -> Result<Doc, String> {
 }
 
 impl Doc {
+    /// cadmpeg's decode report, one diagnostic a line (for the probes in examples/).
+    pub fn report_lines(&self) -> Vec<String> {
+        serde_json::to_value(&self.report)
+            .ok()
+            .and_then(|v| v["diagnostics"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .map(|d| d.to_string().chars().take(300).collect())
+            .collect()
+    }
+
+    /// The faces whose surface cadmpeg left unread (`unknown`): left out of the STEP, so the
+    /// part opens with holes in it.
+    pub fn count_unread(&self) -> usize {
+        use cadmpeg_ir::geometry::{SolvedSurfaceGeometry, SurfaceGeometry};
+        let unknown: std::collections::HashSet<_> = self.ir.geometry.surfaces.iter().filter(|s| matches!(s.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Unknown { .. }))).map(|s| s.id.clone()).collect();
+        self.ir.geometry.faces.iter().filter(|f| unknown.contains(&f.surface)).count()
+    }
+
     /// The model as STEP, refusing a file with no geometry.
     pub fn step(&self) -> Result<Vec<u8>, String> {
         let strict = cadmpeg_ir::report::strictness::Strictness::default().with_code("export:output.empty");

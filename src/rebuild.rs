@@ -147,6 +147,18 @@ pub fn one_body(part: &Doc, tsv: &str, specs: &[(f64, String)], orig: &Body, ori
         // what the rebuild may leave off: modelled threads, small edge breaks
         let slack = (orig.volume * 5e-4).max(0.02) + plan.thread_volume * 1.5 + (plan.break_volume + recognise::g2_volume(&b, &plan)) * 1.5;
         let tol = (if plan.thread_volume > 0.0 { 0.5 } else { 0.01 } + plan.break_size).max(0.02);
+        // (along a thread's own axis the part's length holds)
+        let tight = (if plan.thread_volume > 0.0 { 0.05 } else { 0.01 } + plan.break_size).max(0.02);
+        // (an edge break left sharp makes the rebuild bigger, never smaller: falling short,
+        // only the thread's own allowance)
+        let short_tol = (if plan.thread_volume > 0.0 { 0.5f64 } else { 0.01 }).max(0.02);
+        let short_tight = (if plan.thread_volume > 0.0 { 0.05f64 } else { 0.01 }).max(0.02);
+        let box_ok = |bb: &[f64; 6]| {
+            (0..6).all(|i| {
+                let short = if i < 3 { bb[i] - orig.bbox[i] } else { orig.bbox[i] - bb[i] };
+                (bb[i] - orig.bbox[i]).abs() <= recognise::box_tol(&plan, i % 3, tol, tight) && short <= recognise::box_tol(&plan, i % 3, short_tol, short_tight)
+            })
+        };
         let diag = d3([orig.bbox[0], orig.bbox[1], orig.bbox[2]], [orig.bbox[3], orig.bbox[4], orig.bbox[5]]);
         // the centre of mass, as far as what the rebuild leaves off can move it
         let com_tol = 0.005 + diag * slack / orig.volume.max(1e-9);
@@ -188,7 +200,7 @@ pub fn one_body(part: &Doc, tsv: &str, specs: &[(f64, String)], orig: &Body, ori
                     }
                 };
                 let why = match got.as_slice() {
-                    [one] if (one.volume - orig.volume).abs() <= slack && bbox_gap(&one.bbox, &orig.bbox) <= tol => {
+                    [one] if (one.volume - orig.volume).abs() <= slack && box_ok(&one.bbox) => {
                         let com_off = match (one.com, orig.com) {
                             (Some(a), Some(b)) => d3(a, b),
                             _ => 0.0,
@@ -226,6 +238,8 @@ pub struct Outcome {
     pub lines: Vec<(String, Result<String, String>)>,
     /// The solid bodies the import holds (each placed copy one).
     pub bodies: usize,
+    /// The import's bodies SolidCraft holds open (faces that didn't come through).
+    pub open: usize,
 }
 
 /// The body name a body's script is written with, given each placed copy's own name after.
@@ -253,7 +267,12 @@ struct Copy {
 pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dyn Eval, progress: &mut dyn FnMut(f32, &str), cancelled: &dyn Fn() -> bool) -> Result<Outcome, String> {
     progress(0.25, "Measuring the imported bodies");
     let base_bytes = crate::container::design(base, blobs)?;
-    let imported = bodies_of(&ev.measure(&base_bytes).map_err(|e| format!("SolidCraft could not open the import: {e}"))?);
+    let measured = ev.measure(&base_bytes).map_err(|e| format!("SolidCraft could not open the import: {e}"))?;
+    let imported = bodies_of(&measured);
+    let open = {
+        let m = if measured.get("bodies").is_some() { &measured } else { &measured["measure"] };
+        m["bodies"].as_array().into_iter().flatten().filter(|b| b["volume_mm3"].is_null()).count()
+    };
     let ids = doc.solid_ids();
     // (a lone body's faces read now, while the import is staged)
     let base_skin = match imported.as_slice() {
@@ -368,7 +387,7 @@ pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dy
         }
     }
     if rebuilt.is_empty() {
-        return Ok(Outcome { document: None, lines, bodies: imported.len() });
+        return Ok(Outcome { document: None, lines, bodies: imported.len() , open });
     }
     progress(0.92, "Putting the rebuilt bodies into the design");
     let mut t = Translator::new(Some(base), Level::Full);
@@ -428,7 +447,7 @@ pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dy
             }
         }
     }
-    Ok(Outcome { document: Some(document), lines, bodies: imported.len() })
+    Ok(Outcome { document: Some(document), lines, bodies: imported.len() , open })
 }
 
 /// A box placed by a turn that only swaps and flips axes (and a move): the placed box, or None

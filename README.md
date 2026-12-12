@@ -21,6 +21,10 @@ Assemblies are rebuilt part by part: each part once where its component draws it
 the assembly puts it. Hidden bodies are left out, as Fusion shows the design. Alibre parts come in at
 their true size whatever unit they were saved in.
 
+Some surfaces can't be read yet (some of the procedural surfaces in Alibre parts). A body missing
+faces comes in with holes and may be the wrong size, so it is never rebuilt, and the import report
+marks it **Part incomplete**. In a design of several bodies, the others are still rebuilt.
+
 It gives itself about two minutes; bodies not rebuilt by then stay imported, so a large design still
 opens.
 

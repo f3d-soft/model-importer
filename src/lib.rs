@@ -130,7 +130,25 @@ pub fn import(name: &str, bytes: Vec<u8>, ev: Option<&mut dyn rebuild::Eval>, pr
     let mut items = Vec::new();
     let mut native = 0;
     let mut document = base.clone();
+    // (a part with faces cadmpeg couldn't read is never rebuilt: the check would compare the
+    // rebuild against a part with faces missing)
+    let unread = doc.count_unread();
+    if unread > 0 {
+        items.push(json!({
+            "severity": "degraded", "title": "Part incomplete", "subject": subject,
+            "message": if solids <= 1 {
+                format!("{unread} face(s) couldn't be read (a kind of surface not read yet), so the part has holes and may come out the wrong size. It is imported as it is.")
+            } else {
+                format!("{unread} face(s) couldn't be read (a kind of surface not read yet), so the bodies with them have holes and may come out the wrong size. They are imported as they are.")
+            },
+            "code": "unread-faces",
+        }));
+    }
+    // (a body with holes opens in SolidCraft as an open shell, which it can't measure, so in a
+    // design of several bodies only the others are rebuilt)
+    let ev = if unread > 0 && solids <= 1 { None } else { ev };
     match ev.map(|ev| rebuild::rebuild(&doc, &base, &blobs, ev, progress, cancelled)) {
+        None if unread > 0 => {}
         None => items.push(json!({
             "severity": "degraded", "title": "Imported as geometry", "subject": subject,
             "message": "The design's bodies are imported as they are, without editable features.",
@@ -145,6 +163,13 @@ pub fn import(name: &str, bytes: Vec<u8>, ev: Option<&mut dyn rebuild::Eval>, pr
         Some(Ok(out)) => {
             // (the import's own count: a part placed twice is two bodies)
             solids = solids.max(out.bodies);
+            if out.open > 0 {
+                items.push(json!({
+                    "severity": "degraded", "title": "Part incomplete", "subject": subject,
+                    "message": format!("{} bod{} came in open: some faces didn't come through, so {} holes and may come out the wrong size.", out.open, if out.open == 1 { "y" } else { "ies" }, if out.open == 1 { "it has" } else { "they have" }),
+                    "code": "open-import",
+                }));
+            }
             for (body, how) in &out.lines {
                 match how {
                     Ok(_) => native += 1,
