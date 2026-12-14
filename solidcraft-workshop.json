@@ -3,7 +3,7 @@
   "id": "model-importer",
   "name": "Model Importer",
   "kind": "plugin",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "licence": "Apache-2.0",
   "min_app_version": "0.60.1",
   "summary": "Opens Fusion 360 (.f3d, .f3z) and Alibre (.ad_prt) files and rebuilds each body as editable SolidCraft features, checked.",
@@ -11,7 +11,7 @@
   "tags": ["fusion-360", "alibre", "import", "f3d", "native-features"],
   "permissions": ["clock"],
   "files": [
-    { "asset": "model-importer-0.4.0.zip", "role": "package" },
+    { "asset": "model-importer-0.4.1.zip", "role": "package" },
     { "path": "docs/cover.png", "role": "image" }
   ]
 }

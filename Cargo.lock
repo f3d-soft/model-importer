@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "model-importer"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "cadmpeg-container",
  "cadmpeg-core",
