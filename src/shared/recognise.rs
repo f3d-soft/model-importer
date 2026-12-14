@@ -95,6 +95,9 @@ pub enum Ent {
     Circle { c: [f64; 2], r: f64 },
     /// A whole ellipse: centre, the major half-axis as a vector, the minor half-axis.
     Ellipse { c: [f64; 2], u: [f64; 2], rb: f64 },
+    /// A B-spline: control points, weights (all alike unless a rational quadratic), degree and
+    /// clamped knots; closed when its ends meet.
+    Spline { p: Vec<[f64; 2]>, w: Vec<f64>, deg: usize, k: Vec<f64> },
 }
 
 #[derive(Debug)]
@@ -986,6 +989,7 @@ fn near_outline_tol(ents: &[Ent], p: [f64; 2], tol: f64) -> bool {
                 None => false,
             },
             Ent::Ellipse { .. } => false,
+            sp @ Ent::Spline { .. } => spl_dist(sp, p) < tol,
         })
     }
 }
@@ -1020,6 +1024,7 @@ fn two_way_span(stock: &Stock, l: &Line, mid: f64) -> Option<(f64, f64)> {
                 let k = u[0].hypot(u[1]).max(*rb);
                 vec![[c[0] - k, c[1] - k], [c[0] + k, c[1] + k]]
             }
+            Ent::Spline { p, .. } => p.clone(),
         }).collect();
         let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         for q in pts {
@@ -1735,6 +1740,7 @@ fn stock_span(stock: &Stock, l: &Line, mid: f64) -> Option<(f64, f64)> {
                     Ent::Arc { s, e, m } => s[1].max(e[1]).max(m[1]),
                     Ent::Circle { c, r } => c[1] + r,
                     Ent::Ellipse { c, u, rb } => c[1] + u[0].hypot(u[1]).max(*rb),
+                    Ent::Spline { p, .. } => p.iter().map(|q| q[1]).fold(f64::NEG_INFINITY, f64::max),
                 })
                 .fold(0.0, f64::max);
             // (a hole square to the axis meets the outside where the profile is at its place
@@ -3061,6 +3067,7 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize], foot: bool, chords: bool) -> 
                     Ent::Arc { s, e, m } => s[1].max(e[1]).max(m[1]),
                     Ent::Circle { c, r } => c[1] + r,
                     Ent::Ellipse { c, u, rb } => c[1] + u[0].hypot(u[1]).max(*rb),
+                    Ent::Spline { p, .. } => p.iter().map(|q| q[1]).fold(f64::NEG_INFINITY, f64::max),
                 })
                 .fold(0.0, f64::max);
             let c = dot(*tf, d);
@@ -3596,7 +3603,7 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize], foot: bool, chords: bool) -> 
                 ends.push(*s);
                 ends.push(*e);
             }
-            Ent::Circle { .. } | Ent::Ellipse { .. } => {}
+            Ent::Circle { .. } | Ent::Ellipse { .. } | Ent::Spline { .. } => {}
         }
     }
     let mut snapped = ends.clone();
@@ -3624,7 +3631,7 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize], foot: bool, chords: bool) -> 
                 *e = snapped[k + 1];
                 k += 2;
             }
-            Ent::Circle { .. } | Ent::Ellipse { .. } => {}
+            Ent::Circle { .. } | Ent::Ellipse { .. } | Ent::Spline { .. } => {}
         }
     }
 
@@ -3642,7 +3649,7 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize], foot: bool, chords: bool) -> 
                     p.push(*m);
                     p.push(*e);
                 }
-                Ent::Circle { .. } | Ent::Ellipse { .. } => {}
+                Ent::Circle { .. } | Ent::Ellipse { .. } | Ent::Spline { .. } => {}
             }
         }
         p
@@ -3735,6 +3742,10 @@ fn loops_of(ents: &[Ent]) -> Vec<(Vec<usize>, bool)> {
                         let l = u[0].hypot(u[1]);
                         [c[0] + u[0] * 0.6 - u[1] / l * rb * 0.8, c[1] + u[1] * 0.6 + u[0] / l * rb * 0.8]
                     }
+                    sp @ Ent::Spline { .. } => {
+                        let q = spl_poly(sp);
+                        q[q.len() / 2]
+                    }
                 })
                 .map(|p| [p[0] + 1.37e-6, p[1] + 2.91e-6])
                 .collect();
@@ -3807,6 +3818,11 @@ fn inside(ents: &[Ent], p: [f64; 2]) -> bool {
                 let steps = 64;
                 for k in 0..steps {
                     segs.push((at(2.0 * PI * k as f64 / steps as f64), at(2.0 * PI * (k + 1) as f64 / steps as f64)));
+                }
+            }
+            sp @ Ent::Spline { .. } => {
+                for q in spl_poly(sp).windows(2) {
+                    segs.push((q[0], q[1]));
                 }
             }
             Ent::Circle { c, r } => {
@@ -3894,7 +3910,7 @@ fn plate_columns(slabs: &[(f64, f64, Vec<Ent>, Vec<f64>)]) -> (Vec<(f64, f64, Ve
                         Ent::Line(a, b) => far(*a) || far(*b),
                         Ent::Arc { s, e, m } => far(*s) || far(*e) || far(*m),
                         Ent::Circle { c: c2, r: r2 } => (c2[0] - c[0]).hypot(c2[1] - c[1]) + r2 > r + 1e-3,
-                        Ent::Ellipse { .. } => true,
+                        Ent::Ellipse { .. } | Ent::Spline { .. } => true,
                     }
                 })
             {
@@ -4308,6 +4324,13 @@ pub(crate) fn push_ents(c: &mut Vec<Value>, ents: &[Ent]) {
             }
             Ent::Circle { c, r } => json!({"command": "sketch.circle.center", "params": {"center": p2j(*c), "radius": r6(*r)}}),
             Ent::Ellipse { c, u, rb } => json!({"command": "sketch.ellipse", "params": {"center": p2j(*c), "major": p2j([c[0] + u[0], c[1] + u[1]]), "minor_radius": r6(*rb), "axes": true}}),
+            Ent::Spline { p, w, deg, k } => {
+                let mut prm = json!({"points": p.iter().map(|q| p2j(*q)).collect::<Vec<_>>(), "degree": deg, "knots": k});
+                if w.iter().any(|x| (x - w[0]).abs() > 1e-12) {
+                    prm["weights"] = json!(w);
+                }
+                json!({"command": "sketch.spline.control_knots", "params": prm})
+            }
         });
     }
 }
@@ -4877,6 +4900,7 @@ fn near_outline(ents: &[Ent], p: [f64; 2]) -> bool {
             let (s, t) = ((dx * u[0] + dy * u[1]) / (l * l), (-dx * u[1] + dy * u[0]) / (l * rb));
             (s * s + t * t - 1.0).abs() < 1e-4
         }
+        sp @ Ent::Spline { .. } => spl_dist(sp, p) < 1e-4,
         Ent::Arc { s, e, m } => match circle3(*s, *m, *e) {
             Some((c, r)) => {
                 ((p[0] - c[0]).hypot(p[1] - c[1]) - r).abs() < 1e-4
@@ -4956,24 +4980,32 @@ fn meet(a: &Ent, b: &Ent, near: [f64; 2]) -> Option<[f64; 2]> {
 fn close(mut ents: Vec<Ent>, what: &str) -> Result<Vec<Ent>, String> {
     let mut ends: Vec<[f64; 2]> = Vec::new();
     for e in &ents {
-        match e {
-            Ent::Line(a, b) => ends.extend([*a, *b]),
-            Ent::Arc { s, e, .. } => ends.extend([*s, *e]),
-            Ent::Circle { .. } | Ent::Ellipse { .. } => {}
+        if let Some((a, b)) = ends_of(e) {
+            ends.extend([a, b]);
         }
     }
     // each end meets its nearest other end (not its own entity's), and that one it
     let dd = |i: usize, j: usize| (ends[i][0] - ends[j][0]).hypot(ends[i][1] - ends[j][1]);
     let nearest = |i: usize| (0..ends.len()).filter(|&j| j != i && j != (i ^ 1)).min_by(|&a, &b| dd(i, a).total_cmp(&dd(i, b)));
     // (the pieces with ends, in order: ends 2k and 2k+1 are piece k's)
-    let open: Vec<&Ent> = ents.iter().filter(|e| matches!(e, Ent::Line(..) | Ent::Arc { .. })).collect();
+    let open: Vec<&Ent> = ents.iter().filter(|e| ends_of(e).is_some()).collect();
     let mut snapped = ends.clone();
     for i in 0..ends.len() {
         let Some(j) = nearest(i) else { return Err(format!("{what} whose outline doesn't close")) };
         if nearest(j) != Some(i) {
+            if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                eprintln!("outline gap: end {:?} has no mutual nearest end (gap {:.3})", ends[i], dd(i, j));
+            }
             return Err(format!("{what} whose outline doesn't close"));
         }
-        if dd(i, j) < 0.002 {
+        // (a spline's end moves to the line or arc it meets, which stays exact: Fusion's
+        // spline walls meet their neighbours only to its edge tolerance)
+        let spl = |k: usize| matches!(open[k / 2], Ent::Spline { .. });
+        if spl(i) != spl(j) && dd(i, j) < 0.01 {
+            snapped[i] = if spl(i) { ends[j] } else { ends[i] };
+            continue;
+        }
+        if dd(i, j) < if spl(i) { 0.01 } else { 0.002 } {
             snapped[i] = [(ends[i][0] + ends[j][0]) / 2.0, (ends[i][1] + ends[j][1]) / 2.0];
             continue;
         }
@@ -4983,24 +5015,36 @@ fn close(mut ents: Vec<Ent>, what: &str) -> Result<Vec<Ent>, String> {
         // (a round of up to a few mm left off: a pocket's corner rounds filleted afterwards)
         match (dd(i, j) < 5.0).then(|| meet(open[i / 2], open[j / 2], mid)).flatten() {
             Some(p) if (p[0] - mid[0]).hypot(p[1] - mid[1]) < dd(i, j).max(1.0) => snapped[i] = p,
-            _ => return Err(format!("{what} whose outline doesn't close")),
+            _ => {
+                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                    eprintln!("outline gap: ends {:?} and {:?} too far apart to meet (gap {:.3})", ends[i], ends[j], dd(i, j));
+                }
+                return Err(format!("{what} whose outline doesn't close"));
+            }
         }
     }
     let mut k = 0;
     for e in ents.iter_mut() {
+        if ends_of(e).is_none() {
+            continue;
+        }
         match e {
             Ent::Line(a, b) => {
                 *a = snapped[k];
                 *b = snapped[k + 1];
-                k += 2;
             }
             Ent::Arc { s, e, .. } => {
                 *s = snapped[k];
                 *e = snapped[k + 1];
-                k += 2;
             }
-            Ent::Circle { .. } | Ent::Ellipse { .. } => {}
+            Ent::Spline { p, .. } => {
+                let n = p.len() - 1;
+                p[0] = snapped[k];
+                p[n] = snapped[k + 1];
+            }
+            _ => {}
         }
+        k += 2;
     }
     Ok(ents)
 }
@@ -5032,6 +5076,11 @@ fn ends_of(e: &Ent) -> Option<([f64; 2], [f64; 2])> {
     match e {
         Ent::Line(a, b) => Some((*a, *b)),
         Ent::Arc { s, e, .. } => Some((*s, *e)),
+        // (a closed spline, a whole loop, has no ends)
+        Ent::Spline { p, .. } => {
+            let (a, b) = (p[0], p[p.len() - 1]);
+            ((a[0] - b[0]).hypot(a[1] - b[1]) > 1e-6).then_some((a, b))
+        }
         Ent::Circle { .. } | Ent::Ellipse { .. } => None,
     }
 }
@@ -6260,7 +6309,7 @@ fn turned_on(b: &Brep, main: Line, slack: f64, apart: &[usize]) -> Result<(Stock
                     }
                 }
             }
-            Ent::Circle { .. } | Ent::Ellipse { .. } => {}
+            Ent::Circle { .. } | Ent::Ellipse { .. } | Ent::Spline { .. } => {}
         }
     }
     ents.retain(|e| match e {
@@ -6934,7 +6983,9 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
     let u = unit(sub(h, mul(d, dot(h, d))));
     let w = cross(d, u);
     let q2 = |p: V3| [dot(p, u), dot(p, w)];
-    let threads: Vec<V3> = b.faces.iter().filter(|f| matches!(f.surf, Surf::Other(_))).map(|f| f.centre()).collect();
+    // (a spline wall swept along d, a sketched spline extruded, is a wall: its section curve)
+    let spline_wall = |f: &Face| f.extr.as_ref().is_some_and(|e| dot(e.dir, d).abs() > 1.0 - ANG);
+    let threads: Vec<V3> = b.faces.iter().filter(|f| matches!(f.surf, Surf::Other(_)) && f.extr.is_none()).map(|f| f.centre()).collect();
     let mut levels: Vec<f64> = Vec::new();
     let mut walls: Vec<usize> = Vec::new();
     let mut used: Vec<usize> = apart.to_vec();
@@ -6952,6 +7003,7 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
             Surf::Cyl { a, .. } => dot(a, d).abs() > 1.0 - ANG,
             Surf::Plane { n, .. } => dot(n, d).abs() < ANG || (dot(n, d).abs() < DRAFT && !skip.contains(&i)),
             Surf::Cone { a, half, .. } => dot(a, d).abs() > 1.0 - ANG && half.abs() < DRAFT_ANG && !skip.contains(&i),
+            Surf::Other(_) => spline_wall(f),
             _ => false,
         };
         // (nor the end of a shallow flat across the plate, small as an edge break, where it
@@ -6982,7 +7034,12 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
                 }
                 walls.push(i);
             }
-            Surf::Other(_) => {}
+            Surf::Other(_) if spline_wall(f) => walls.push(i),
+            Surf::Other(_) => {
+                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                    eprintln!("plate along {d:?} leaves out a {} face {i} (area {:.2})", f.kind(), f.area);
+                }
+            }
             // a hole drilled across the plate (into its edge), with its drill point or
             // countersink: the holes take it, as on a block
             Surf::Cyl { .. } | Surf::Cone { .. } if f.reversed => {}
@@ -7178,6 +7235,14 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
                 Surf::Cone { a, half, .. } => -half.sin() * dot(a, d) * if f.reversed { -1.0 } else { 1.0 },
                 _ => 0.0,
             };
+            // (a polynomial spline taken as a round only comes close to it: its own curve, so
+            // that it meets its neighbours exactly; a plane is exact)
+            let surf = match f.surf {
+                Surf::Plane { .. } => surf,
+                Surf::Other(_) => surf,
+                _ if spline_wall(f) && f.extr.as_ref().is_some_and(|e| e.w.iter().all(|x| (x - e.w[0]).abs() < 1e-12)) => Surf::Other("spline".into()),
+                _ => surf,
+            };
             let before = ents.len();
             if let Surf::Ellip { o, u: eu, ra, rb, .. } = surf {
                 let c = q2(o);
@@ -7282,7 +7347,40 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
                         ents.push(a);
                     }
                 }
-                _ => {}
+                Surf::Other(_) if f.extr.is_some() => {
+                    let e = f.extr.as_ref().unwrap();
+                    // the section curve in the layer's plane (swept along d, alike in every layer)
+                    let p2: Vec<[f64; 2]> = e.pts.iter().map(|p| q2(*p)).collect();
+                    let whole = Ent::Spline { p: p2.clone(), w: e.w.clone(), deg: e.deg, k: e.knots.clone() };
+                    // the face's stretch of it: between where its edges cross the layer, else
+                    // between its corners
+                    let mut cross: Vec<[f64; 2]> = Vec::new();
+                    for (p, q) in &f.segs {
+                        let (tp, tq) = (dot(*p, d), dot(*q, d));
+                        if (tp - mid) * (tq - mid) < 0.0 {
+                            cross.push(q2(add(*p, mul(sub(*q, *p), (mid - tp) / (tq - tp)))));
+                        }
+                    }
+                    if cross.len() < 2 {
+                        cross = pts.clone();
+                    }
+                    let (k0, k1) = (e.knots[0], e.knots[e.knots.len() - 1]);
+                    let snap = |t: f64| e.knots.iter().copied().find(|x| (x - t).abs() < 1e-7 * (k1 - k0)).unwrap_or(t);
+                    let ts: Vec<f64> = cross.iter().map(|q| snap(spl_near(&whole, *q).0)).collect();
+                    let (t0, t1) = (ts.iter().copied().fold(f64::INFINITY, f64::min), ts.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+                    // (no corners on it, or both at one place: the whole closed curve)
+                    let (t0, t1) = if t1 - t0 < 1e-9 * (k1 - k0) { (k0, k1) } else { (t0, t1) };
+                    match spl_piece(&p2, &e.w, e.deg, &e.knots, t0, t1) {
+                        Some(sp) => ents.push(sp),
+                        None => return Err("a spline wall SolidCraft can't draw".into()),
+                    }
+                }
+                ref other => {
+                    if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                        let kind = format!("{other:?}");
+                        eprintln!("plate layer skips a {} wall", kind.split([' ', '{', '(']).next().unwrap_or("?"));
+                    }
+                }
             }
             for _ in before..ents.len() {
                 nds.push(nd);
@@ -7302,7 +7400,7 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
                 .map(|e| match e {
                     Ent::Line(a, b) => (b[0] - a[0]).hypot(b[1] - a[1]) >= 0.002,
                     Ent::Arc { s, e, .. } => (e[0] - s[0]).hypot(e[1] - s[1]) >= 0.002,
-                    Ent::Circle { .. } | Ent::Ellipse { .. } => true,
+                    Ent::Circle { .. } | Ent::Ellipse { .. } | Ent::Spline { .. } => true,
                 })
                 .collect();
             let mut it = keep.iter();
@@ -7367,4 +7465,143 @@ pub fn box_tol(plan: &Plan, k: usize, loose: f64, tight: f64) -> f64 {
     } else {
         loose
     }
+}
+
+/// A point on a B-spline (rational when its weights differ), de Boor's way.
+fn spl_at(p: &[[f64; 2]], w: &[f64], deg: usize, k: &[f64], t: f64) -> [f64; 2] {
+    let n = p.len();
+    let t = t.clamp(k[deg], k[n]);
+    let mut s = deg;
+    while s + 1 < n && k[s + 1] <= t {
+        s += 1;
+    }
+    let mut d: Vec<[f64; 3]> = (0..=deg).map(|j| {
+        let i = j + s - deg;
+        [p[i][0] * w[i], p[i][1] * w[i], w[i]]
+    }).collect();
+    for r in 1..=deg {
+        for j in (r..=deg).rev() {
+            let i = j + s - deg;
+            let den = k[i + deg - r + 1] - k[i];
+            let a = if den > 0.0 { (t - k[i]) / den } else { 0.0 };
+            for c in 0..3 {
+                d[j][c] = (1.0 - a) * d[j - 1][c] + a * d[j][c];
+            }
+        }
+    }
+    [d[deg][0] / d[deg][2], d[deg][1] / d[deg][2]]
+}
+
+/// A spline's points, `per` to each knot span, with their parameters.
+fn spl_samples(e: &Ent, per: usize) -> Vec<(f64, [f64; 2])> {
+    let Ent::Spline { p, w, deg, k } = e else { return Vec::new() };
+    let mut out = Vec::new();
+    for s in *deg..p.len() {
+        let (a, b) = (k[s], k[s + 1]);
+        if b <= a {
+            continue;
+        }
+        for j in 0..per {
+            let t = a + (b - a) * j as f64 / per as f64;
+            out.push((t, spl_at(p, w, *deg, k, t)));
+        }
+    }
+    let t = k[p.len()];
+    out.push((t, spl_at(p, w, *deg, k, t)));
+    out
+}
+
+/// A spline as a polyline (for inside tests and loop points).
+fn spl_poly(e: &Ent) -> Vec<[f64; 2]> {
+    spl_samples(e, 24).into_iter().map(|s| s.1).collect()
+}
+
+/// The parameter on a spline nearest a point, and its distance.
+fn spl_near(e: &Ent, q: [f64; 2]) -> (f64, f64) {
+    let Ent::Spline { p, w, deg, k } = e else { return (0.0, f64::INFINITY) };
+    let pts = spl_samples(e, 64);
+    let dist = |t: f64| {
+        let x = spl_at(p, w, *deg, k, t);
+        (x[0] - q[0]).hypot(x[1] - q[1])
+    };
+    let i = (0..pts.len()).min_by(|&a, &b| {
+        let (pa, pb) = (pts[a].1, pts[b].1);
+        (pa[0] - q[0]).hypot(pa[1] - q[1]).total_cmp(&(pb[0] - q[0]).hypot(pb[1] - q[1]))
+    }).unwrap_or(0);
+    let (mut lo, mut hi) = (pts[i.saturating_sub(1)].0, pts[(i + 1).min(pts.len() - 1)].0);
+    // (golden section between the neighbours of the nearest sample)
+    let g = 0.618_033_988_75;
+    for _ in 0..60 {
+        let (a, b) = (hi - g * (hi - lo), lo + g * (hi - lo));
+        if dist(a) < dist(b) {
+            hi = b;
+        } else {
+            lo = a;
+        }
+    }
+    let t = (lo + hi) / 2.0;
+    (t, dist(t))
+}
+
+fn spl_dist(e: &Ent, q: [f64; 2]) -> f64 {
+    spl_near(e, q).1
+}
+
+/// Insert a knot once (Boehm), on homogeneous control points.
+fn spl_insert(k: &mut Vec<f64>, h: &mut Vec<[f64; 3]>, deg: usize, t: f64) {
+    let n = h.len();
+    let mut kk = deg;
+    while kk + 1 < n && k[kk + 1] <= t {
+        kk += 1;
+    }
+    let mut out = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        if i + deg <= kk {
+            out.push(h[i]);
+        } else if i > kk {
+            out.push(h[i - 1]);
+        } else {
+            let den = k[i + deg] - k[i];
+            let a = if den > 0.0 { (t - k[i]) / den } else { 0.0 };
+            out.push([0, 1, 2].map(|c| (1.0 - a) * h[i - 1][c] + a * h[i][c]));
+        }
+    }
+    k.insert(kk + 1, t);
+    *h = out;
+}
+
+/// The stretch of a spline from parameter t0 to t1, as its own clamped spline. None when
+/// SolidCraft can't draw it exactly (rational but not a quadratic).
+fn spl_piece(p: &[[f64; 2]], w: &[f64], deg: usize, k: &[f64], t0: f64, t1: f64) -> Option<Ent> {
+    if p.len() < deg + 1 || k.len() != p.len() + deg + 1 || !(t1 > t0) {
+        return None;
+    }
+    // (clamped only: a periodic spline's ends are left as they are)
+    if k[..=deg].iter().any(|x| *x != k[0]) || k[k.len() - deg - 1..].iter().any(|x| *x != k[k.len() - 1]) {
+        return None;
+    }
+    let (t0, t1) = (t0.max(k[0]), t1.min(k[k.len() - 1]));
+    let mut k = k.to_vec();
+    let mut h: Vec<[f64; 3]> = p.iter().zip(w).map(|(q, w)| [q[0] * w, q[1] * w, *w]).collect();
+    let eps = 1e-12 * (k[k.len() - 1] - k[0]).abs().max(1.0);
+    for t in [t0, t1] {
+        while k.iter().filter(|x| (*x - t).abs() <= eps).count() < deg + 1 {
+            spl_insert(&mut k, &mut h, deg, t);
+        }
+    }
+    let a = k.iter().position(|x| (x - t0).abs() <= eps)?;
+    let b = k.iter().rposition(|x| (x - t1).abs() <= eps)?;
+    if b < a + 2 * deg + 1 {
+        return None;
+    }
+    let ks: Vec<f64> = k[a..=b].to_vec();
+    let hs = &h[a..=b - deg - 1];
+    let w: Vec<f64> = hs.iter().map(|q| q[2]).collect();
+    let rational = w.iter().any(|x| (x / w[0] - 1.0).abs() > 1e-9);
+    if rational && deg != 2 {
+        return None;
+    }
+    let pts: Vec<[f64; 2]> = hs.iter().map(|q| [q[0] / q[2], q[1] / q[2]]).collect();
+    let w = if rational { w } else { vec![1.0; pts.len()] };
+    Some(Ent::Spline { p: pts, w, deg, k: ks })
 }

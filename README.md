@@ -12,7 +12,9 @@ instead of a plain imported solid.
 1. Reads the file with [cadmpeg](https://github.com/cadmpeg/cadmpeg) and opens it as an Import, as
    SolidCraft opens a STEP file.
 2. Works out each body's stock (a block at any angle, a turned profile, stacked plate sections) and
-   its features, and writes them into the design as SolidCraft features.
+   its features, and writes them into the design as SolidCraft features. Plate outlines may have
+   spline walls (drawn with Fusion's own control points), and free-form surfaces that are really
+   flat, round, conical, spherical or toroidal are read as those shapes.
 3. Checks every rebuilt body with a test build in SolidCraft before the design opens: volume, size,
    centre of mass and faces. A body that does not check stays imported, with the reason in the
    import report.

@@ -78,6 +78,20 @@ pub struct Face {
     /// for files written before the triangles were kept): for what the part covers seen
     /// along a direction (`recognise::silhouette`).
     pub tris: Vec<[V3; 3]>,
+    /// A spline wall swept straight along one direction (a sketched spline extruded): its
+    /// section curve, for an outline.
+    pub extr: Option<Extr>,
+}
+
+/// A B-spline section curve (rational when its weights differ) swept along `dir` (a unit
+/// vector): an extruded spline wall.
+#[derive(Clone, Debug)]
+pub struct Extr {
+    pub pts: Vec<V3>,
+    pub w: Vec<f64>,
+    pub deg: usize,
+    pub knots: Vec<f64>,
+    pub dir: V3,
 }
 
 impl Face {
@@ -147,6 +161,11 @@ pub fn load_text(text: &str, tsv_text: &str, samples: Option<&Value>) -> Result<
     // along) have no faces and are left out of the import, so they don't count
     let bodies = arr("bodies").iter().filter(|b| b["kind"].as_str() != Some("wire")).count();
     let mut surfaces: HashMap<String, Surf> = HashMap::new();
+    // (the NURBS surfaces taken as a plain shape, and whether the shape's normal is the
+    // spline's turned round)
+    let mut exact: HashMap<String, bool> = HashMap::new();
+    // (the NURBS surfaces that are a spline swept straight: their section curves)
+    let mut extrs: HashMap<String, Extr> = HashMap::new();
     for s in arr("surfaces") {
         let id = s["id"].as_str().unwrap_or_default().to_string();
         let geo = &s["geometry"];
@@ -190,8 +209,23 @@ pub fn load_text(text: &str, tsv_text: &str, samples: Option<&Value>) -> Result<
                 (Some(c), Some(r)) => Surf::Sphere { c, r },
                 _ => Surf::Other("sphere".into()),
             },
+            // (a B-spline patch that is exactly a plain shape: that shape)
+            "nurbs" if std::env::var_os("F3DCONVERT_NO_EXACT").is_none() => match exact_nurbs(val) {
+                Some((sf, flip)) => {
+                    exact.insert(id.clone(), flip);
+                    sf
+                }
+                None => Surf::Other("nurbs".into()),
+            },
             k => Surf::Other(k.to_string()),
         };
+        // (also when it was taken as a plain shape: a polynomial spline only comes close to a
+        // round, and an outline needs it as it is)
+        if kind == "nurbs" {
+            if let Some(e) = extruded(val) {
+                extrs.insert(id.clone(), e);
+            }
+        }
         surfaces.insert(id, surf);
     }
     let points: HashMap<String, V3> =
@@ -247,8 +281,14 @@ pub fn load_text(text: &str, tsv_text: &str, samples: Option<&Value>) -> Result<
     let mut edge_faces: HashMap<String, Vec<usize>> = HashMap::new();
     for f in arr("faces") {
         let id = f["id"].as_str().unwrap_or_default().to_string();
-        let surf = surfaces.get(f["surface"].as_str().unwrap_or_default()).cloned().unwrap_or(Surf::Other("missing".into()));
-        let (bbox, ax, sweep, area) = measured.get(&id).cloned().ok_or_else(|| format!("face {id} not measured"))?;
+        let sid = f["surface"].as_str().unwrap_or_default();
+        let surf = surfaces.get(sid).cloned().unwrap_or(Surf::Other("missing".into()));
+        let (bbox, mut ax, sweep, area) = measured.get(&id).cloned().ok_or_else(|| format!("face {id} not measured"))?;
+        let flip = exact.get(sid).copied();
+        // (cadmpeg measured a spline face with no axis: its span and sweep from the mesh)
+        if flip.is_some() {
+            ax = (f64::NAN, f64::NAN);
+        }
         let idx = faces.len();
         let mut verts = Vec::new();
         let mut segs = Vec::new();
@@ -277,7 +317,7 @@ pub fn load_text(text: &str, tsv_text: &str, samples: Option<&Value>) -> Result<
         // (a seam, the join of a closed cylinder with itself, is in the loop twice and is no
         // boundary)
         let segs: Vec<(V3, V3)> = segs.into_iter().zip(&seg_edges).filter(|(_, e)| seg_edges.iter().filter(|x| x == e).count() == 1).map(|(s, _)| s).collect();
-        faces.push(Face { id, surf, reversed: f["sense"] == "reversed", bbox, ax, sweep, area, verts, segs, neighbours: Vec::new(), refit: false, mesh: Vec::new(), g2: false, tris: Vec::new() });
+        faces.push(Face { id, surf, reversed: (f["sense"] == "reversed") != flip.unwrap_or(false), bbox, ax, sweep, area, verts, segs, neighbours: Vec::new(), refit: false, mesh: Vec::new(), g2: false, tris: Vec::new(), extr: extrs.get(sid).cloned() });
     }
     for list in edge_faces.values() {
         for &a in list {
@@ -935,4 +975,416 @@ fn tangent_round(p: &[(f64, f64)], n: &[(f64, f64)]) -> Option<([f64; 2], f64, f
     let r = (ra + rb) / 2.0;
     let worst = p.iter().map(|q| ((q.0 - c[0]).hypot(q.1 - c[1]) - r).abs()).fold(0.0, f64::max);
     Some((c, r, worst))
+}
+
+// ---------------------------------------------------------------------------------------------
+// NURBS surfaces that are exactly a plain shape: CAD files brought through another program
+// (most Alibre parts that began as an imported file, some Fusion ones) store flat faces, round
+// walls, cones, balls and rounds as B-spline patches (a rational bicubic for a quarter round,
+// say). Each is evaluated from its own definition, and taken as the plane, cylinder, cone,
+// sphere or torus it lies on when every sample is within a few thousandths of a millimetre
+// of it. A thread's flank or any truly free-form face never fits that closely.
+
+/// A NURBS surface as cadmpeg gives it: control points (rows along u, each along v), their
+/// weights, the two degrees and knot vectors.
+struct Nurbs {
+    pts: Vec<Vec<V3>>,
+    w: Vec<Vec<f64>>,
+    du: usize,
+    dv: usize,
+    ku: Vec<f64>,
+    kv: Vec<f64>,
+}
+
+impl Nurbs {
+    fn read(v: &Value) -> Option<Nurbs> {
+        let poles = &v["poles"];
+        let rational = poles["kind"].as_str() == Some("rational");
+        let mut pts = Vec::new();
+        let mut w = Vec::new();
+        for row in poles["rows"].as_array()? {
+            let (mut pr, mut wr) = (Vec::new(), Vec::new());
+            for q in row.as_array()? {
+                if rational {
+                    pr.push(v3(&q["point"])?);
+                    wr.push(q["weight"].as_f64()?);
+                } else {
+                    pr.push(v3(q)?);
+                    wr.push(1.0);
+                }
+            }
+            pts.push(pr);
+            w.push(wr);
+        }
+        let nums = |k: &str| v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_f64()).collect::<Vec<f64>>());
+        let (ku, kv) = (nums("u_knots")?, nums("v_knots")?);
+        let (du, dv) = (v["u_degree"].as_u64()? as usize, v["v_degree"].as_u64()? as usize);
+        let (nu, nv) = (pts.len(), pts.first()?.len());
+        if nu < 2 || nv < 2 || pts.iter().any(|r| r.len() != nv) || ku.len() != nu + du + 1 || kv.len() != nv + dv + 1 || w.iter().flatten().any(|x| *x <= 0.0) {
+            return None;
+        }
+        Some(Nurbs { pts, w, du, dv, ku, kv })
+    }
+    fn basis(k: &[f64], p: usize, t: f64) -> Vec<f64> {
+        let n = k.len() - p - 1;
+        let last = k[k.len() - 1];
+        let mut b: Vec<f64> = (0..k.len() - 1).map(|i| if (k[i] <= t && t < k[i + 1]) || (t >= last && k[i] < last && k[i + 1] >= last) { 1.0 } else { 0.0 }).collect();
+        for d in 1..=p {
+            let m = k.len() - 1 - d;
+            let mut nb = vec![0.0; m];
+            for i in 0..m {
+                let mut s = 0.0;
+                if k[i + d] > k[i] {
+                    s += (t - k[i]) / (k[i + d] - k[i]) * b[i];
+                }
+                if k[i + d + 1] > k[i + 1] {
+                    s += (k[i + d + 1] - t) / (k[i + d + 1] - k[i + 1]) * b[i + 1];
+                }
+                nb[i] = s;
+            }
+            b = nb;
+        }
+        b.truncate(n);
+        b
+    }
+    fn at(&self, u: f64, v: f64) -> V3 {
+        let (bu, bv) = (Self::basis(&self.ku, self.du, u), Self::basis(&self.kv, self.dv, v));
+        let (mut p, mut s) = ([0.0; 3], 0.0);
+        for (i, a) in bu.iter().enumerate() {
+            if *a == 0.0 {
+                continue;
+            }
+            for (j, b) in bv.iter().enumerate() {
+                let k = a * b * self.w[i][j];
+                if k != 0.0 {
+                    p = add(p, mul(self.pts[i][j], k));
+                    s += k;
+                }
+            }
+        }
+        mul(p, 1.0 / s)
+    }
+    /// Points and unit normals (du x dv) on a grid over the parameter range, each knot span
+    /// sampled, the patch's edges kept off (a ball's pole has no normal).
+    fn samples(&self) -> Vec<(V3, V3)> {
+        let range = |k: &[f64], p: usize| (k[p], k[k.len() - p - 1]);
+        let ((u0, u1), (v0, v1)) = (range(&self.ku, self.du), range(&self.kv, self.dv));
+        if !(u1 > u0 && v1 > v0) {
+            return Vec::new();
+        }
+        let spans = |k: &[f64], _p: usize| (k.windows(2).filter(|w| w[1] > w[0]).count()).clamp(1, 12);
+        let (nu, nv) = (3 * spans(&self.ku, self.du) + 4, 3 * spans(&self.kv, self.dv) + 4);
+        let (hu, hv) = ((u1 - u0) * 1e-6, (v1 - v0) * 1e-6);
+        let mut out = Vec::new();
+        for i in 0..nu {
+            let u = u0 + (u1 - u0) * (0.02 + 0.96 * i as f64 / (nu - 1) as f64);
+            for j in 0..nv {
+                let v = v0 + (v1 - v0) * (0.02 + 0.96 * j as f64 / (nv - 1) as f64);
+                let p = self.at(u, v);
+                let tu = sub(self.at(u + hu, v), self.at(u - hu, v));
+                let tv = sub(self.at(u, v + hv), self.at(u, v - hv));
+                let n = cross(tu, tv);
+                if norm(n) > 1e-30 && norm(tu) > 0.0 && norm(tv) > 0.0 && norm(n) > 1e-6 * norm(tu) * norm(tv) {
+                    out.push((p, unit(n)));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The eigenvectors of a symmetric 3x3 matrix, smallest eigenvalue first (Jacobi).
+fn eigen3(m: [[f64; 3]; 3]) -> ([f64; 3], [V3; 3]) {
+    let mut a = m;
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..60 {
+        let (mut p, mut q, mut big) = (0, 1, 0.0);
+        for i in 0..3 {
+            for j in i + 1..3 {
+                if a[i][j].abs() > big {
+                    big = a[i][j].abs();
+                    p = i;
+                    q = j;
+                }
+            }
+        }
+        if big < 1e-300 {
+            break;
+        }
+        let th = 0.5 * (2.0 * a[p][q]).atan2(a[q][q] - a[p][p]);
+        let (c, s) = (th.cos(), th.sin());
+        let mut b = a;
+        for k in 0..3 {
+            b[k][p] = c * a[k][p] - s * a[k][q];
+            b[k][q] = s * a[k][p] + c * a[k][q];
+        }
+        a = b;
+        for k in 0..3 {
+            b[p][k] = c * a[p][k] - s * a[q][k];
+            b[q][k] = s * a[p][k] + c * a[q][k];
+        }
+        a = b;
+        for row in v.iter_mut() {
+            let (x, y) = (row[p], row[q]);
+            row[p] = c * x - s * y;
+            row[q] = s * x + c * y;
+        }
+    }
+    let mut idx = [0, 1, 2];
+    idx.sort_by(|&i, &j| a[i][i].total_cmp(&a[j][j]));
+    let vec = |i: usize| [v[0][i], v[1][i], v[2][i]];
+    ([a[idx[0]][idx[0]], a[idx[1]][idx[1]], a[idx[2]][idx[2]]], [vec(idx[0]), vec(idx[1]), vec(idx[2])])
+}
+
+/// The direction most nearly square to every vector of `ns` (least squares).
+fn least_dir(ns: &[V3]) -> V3 {
+    let mut m = [[0.0; 3]; 3];
+    for n in ns {
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] += n[i] * n[j];
+            }
+        }
+    }
+    unit(eigen3(m).1[0])
+}
+
+/// A point and normal on the plain shape `s`, its own outward normal there.
+fn natural_normal(s: &Surf, p: V3) -> Option<V3> {
+    Some(match *s {
+        Surf::Plane { n, .. } => n,
+        Surf::Cyl { o, a, .. } => {
+            let v = sub(p, o);
+            unit(sub(v, mul(a, dot(v, a))))
+        }
+        Surf::Cone { o, a, r, half } => {
+            let v = sub(p, o);
+            let radial = unit(sub(v, mul(a, dot(v, a))));
+            let _ = r;
+            unit(sub(mul(radial, half.cos()), mul(a, half.sin())))
+        }
+        Surf::Sphere { c, .. } => unit(sub(p, c)),
+        Surf::Torus { c, a, major, .. } => {
+            let v = sub(p, c);
+            let radial = unit(sub(v, mul(a, dot(v, a))));
+            unit(sub(p, add(c, mul(radial, major))))
+        }
+        _ => return None,
+    })
+}
+
+fn dist_to(s: &Surf, p: V3) -> f64 {
+    match *s {
+        Surf::Plane { o, n } => dot(sub(p, o), n).abs(),
+        Surf::Cyl { o, a, r } => {
+            let v = sub(p, o);
+            (norm(sub(v, mul(a, dot(v, a)))) - r).abs()
+        }
+        Surf::Cone { o, a, r, half } => {
+            let v = sub(p, o);
+            let t = dot(v, a);
+            ((norm(sub(v, mul(a, t))) - (r + t * half.tan())) * half.cos()).abs()
+        }
+        Surf::Sphere { c, r } => (dist(p, c) - r).abs(),
+        Surf::Torus { c, a, major, minor } => {
+            let v = sub(p, c);
+            let t = dot(v, a);
+            let rho = norm(sub(v, mul(a, t)));
+            ((rho - major).hypot(t) - minor).abs()
+        }
+        _ => f64::INFINITY,
+    }
+}
+
+/// The plain shape a NURBS surface lies on, and whether its normal (du x dv, turned round
+/// when cadmpeg says so) points against that shape's own; none when it fits none of them.
+fn exact_nurbs(v: &Value) -> Option<(Surf, bool)> {
+    let nb = Nurbs::read(v)?;
+    let mut s = nb.samples();
+    if s.len() < 9 {
+        return None;
+    }
+    if v["normal_reversed"].as_bool() == Some(true) {
+        for (_, n) in s.iter_mut() {
+            *n = mul(*n, -1.0);
+        }
+    }
+    let pts: Vec<V3> = s.iter().map(|x| x.0).collect();
+    let nrm: Vec<V3> = s.iter().map(|x| x.1).collect();
+    let c = mul(pts.iter().fold([0.0; 3], |a, p| add(a, *p)), 1.0 / pts.len() as f64);
+    let size = pts.iter().map(|p| dist(*p, c)).fold(0.0, f64::max);
+    if size <= 0.0 {
+        return None;
+    }
+    let tol = std::env::var("F3DCONVERT_EXACT_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(1e-4) + 1e-6 * size;
+    let fits = |sf: &Surf| pts.iter().all(|p| dist_to(sf, *p) <= tol);
+    let mut cands: Vec<Surf> = Vec::new();
+    // a plane: the points' least direction
+    {
+        let n = least_dir(&pts.iter().map(|p| sub(*p, c)).collect::<Vec<_>>());
+        cands.push(Surf::Plane { o: c, n });
+    }
+    // a cylinder: every normal square to one axis, the points on a circle about it
+    let a = least_dir(&nrm);
+    if nrm.iter().all(|n| dot(*n, a).abs() < 1e-4) {
+        let h = if a[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let u = unit(sub(h, mul(a, dot(h, a))));
+        let w = cross(a, u);
+        let flat: Vec<(f64, f64)> = pts.iter().map(|p| (dot(*p, u), dot(*p, w))).collect();
+        if let Some((cc, r, _)) = circle_fit(&flat) {
+            if r > 0.0 && r < 1e6 {
+                let o0 = add(mul(u, cc[0]), mul(w, cc[1]));
+                // (its origin on the axis level with the points' middle)
+                let o = add(o0, mul(a, dot(c, a)));
+                cands.push(Surf::Cyl { o, a, r });
+            }
+        }
+    }
+    // a cone: every normal at one angle to the axis (the normals' tips on a circle), the apex
+    // the point every normal's plane goes through
+    {
+        let mn = mul(nrm.iter().fold([0.0; 3], |s, n| add(s, *n)), 1.0 / nrm.len() as f64);
+        let ax = least_dir(&nrm.iter().map(|n| sub(*n, mn)).collect::<Vec<_>>());
+        let k = dot(mn, ax);
+        if k.abs() > 1e-4 && k.abs() < 1.0 - 1e-4 && nrm.iter().all(|n| (dot(*n, ax) - k).abs() < 1e-4) {
+            // n . apex = n . p for every point: least squares
+            let (mut m, mut b) = ([[0.0; 3]; 3], [0.0; 3]);
+            for (p, n) in pts.iter().zip(&nrm) {
+                let e = dot(*n, *p);
+                for i in 0..3 {
+                    b[i] += n[i] * e;
+                    for j in 0..3 {
+                        m[i][j] += n[i] * n[j];
+                    }
+                }
+            }
+            if let Some(apex) = solve3(m, b) {
+                // the axis pointing from the apex to the points, r at the points' middle
+                let ax = if dot(sub(c, apex), ax) < 0.0 { mul(ax, -1.0) } else { ax };
+                let o = add(apex, mul(ax, dot(sub(c, apex), ax)));
+                let rv = sub(c, o);
+                let r = norm(sub(rv, mul(ax, dot(rv, ax))));
+                let mean_r: f64 = pts.iter().map(|p| { let v = sub(*p, apex); norm(sub(v, mul(ax, dot(v, ax)))) }).sum::<f64>() / pts.len() as f64;
+                let mean_t: f64 = pts.iter().map(|p| dot(sub(*p, apex), ax)).sum::<f64>() / pts.len() as f64;
+                if mean_t > 0.0 {
+                    let half = (mean_r / mean_t).atan();
+                    let r0 = dot(sub(o, apex), ax) * half.tan();
+                    let _ = r;
+                    cands.push(Surf::Cone { o, a: ax, r: r0, half });
+                }
+            }
+        }
+    }
+    // a sphere: every normal's line through one centre
+    {
+        let (mut m, mut b) = ([[0.0; 3]; 3], [0.0; 3]);
+        for (p, n) in pts.iter().zip(&nrm) {
+            // (I - n n^T) c = (I - n n^T) p
+            for i in 0..3 {
+                for j in 0..3 {
+                    let q = if i == j { 1.0 } else { 0.0 } - n[i] * n[j];
+                    m[i][j] += q;
+                    b[i] += q * p[j];
+                }
+            }
+        }
+        if let Some(cs) = solve3(m, b) {
+            let r = pts.iter().map(|p| dist(*p, cs)).sum::<f64>() / pts.len() as f64;
+            if r > 0.0 && r < 1e6 {
+                cands.push(Surf::Sphere { c: cs, r });
+            }
+        }
+    }
+    // a torus: the points a tube's radius in from the surface on one circle (the core)
+    {
+        let try_rho = |rho: f64| -> Option<(Surf, f64)> {
+            let core: Vec<V3> = pts.iter().zip(&nrm).map(|(p, n)| sub(*p, mul(*n, rho))).collect();
+            let cc = mul(core.iter().fold([0.0; 3], |a, p| add(a, *p)), 1.0 / core.len() as f64);
+            let ax = least_dir(&core.iter().map(|p| sub(*p, cc)).collect::<Vec<_>>());
+            let h = if ax[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let u = unit(sub(h, mul(ax, dot(h, ax))));
+            let w = cross(ax, u);
+            let flat: Vec<(f64, f64)> = core.iter().map(|p| (dot(*p, u), dot(*p, w))).collect();
+            let (c2, major, _) = circle_fit(&flat)?;
+            let ctr = add(add(mul(u, c2[0]), mul(w, c2[1])), mul(ax, dot(cc, ax)));
+            let sf = Surf::Torus { c: ctr, a: ax, major, minor: rho.abs() };
+            let worst = pts.iter().map(|p| dist_to(&sf, *p)).fold(0.0, f64::max);
+            Some((sf, worst))
+        };
+        let mut best: Option<(Surf, f64)> = None;
+        // (the tube's radius, either side of the surface: coarse, then finer round the best)
+        let mut lo = -size * 2.0;
+        let mut hi = size * 2.0;
+        for _ in 0..4 {
+            let steps = 60;
+            let mut bt = (f64::INFINITY, 0.0);
+            for k in 0..=steps {
+                let rho = lo + (hi - lo) * k as f64 / steps as f64;
+                if rho.abs() < 1e-9 {
+                    continue;
+                }
+                if let Some((sf, wv)) = try_rho(rho) {
+                    if wv < bt.0 {
+                        bt = (wv, rho);
+                        if best.as_ref().map_or(true, |b| wv < b.1) {
+                            best = Some((sf, wv));
+                        }
+                    }
+                }
+            }
+            let step = (hi - lo) / steps as f64;
+            lo = bt.1 - step;
+            hi = bt.1 + step;
+        }
+        if let Some((Surf::Torus { c, a, major, minor }, _)) = best {
+            if major > 1e-6 && minor > 1e-6 {
+                cands.push(Surf::Torus { c, a, major, minor });
+            }
+        }
+    }
+    let surf = cands.into_iter().find(|sf| fits(sf))?;
+    // (the plain shape's own normal against the spline's: most samples decide)
+    let agree = pts.iter().zip(&nrm).filter_map(|(p, n)| natural_normal(&surf, *p).map(|m| dot(m, *n))).filter(|d| d.abs() > 0.5).map(|d| if d > 0.0 { 1i64 } else { -1 }).sum::<i64>();
+    Some((surf, agree < 0))
+}
+
+fn solve3(m: [[f64; 3]; 3], b: [f64; 3]) -> Option<V3> {
+    let det = |m: [[f64; 3]; 3]| m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    let d = det(m);
+    let scale = m.iter().flatten().map(|x| x.abs()).fold(0.0, f64::max).powi(3);
+    if d.abs() <= 1e-12 * scale.max(1e-300) {
+        return None;
+    }
+    let mut out = [0.0; 3];
+    for k in 0..3 {
+        let mut mk = m;
+        for i in 0..3 {
+            mk[i][k] = b[i];
+        }
+        out[k] = det(mk) / d;
+    }
+    Some(out)
+}
+
+/// A NURBS patch that is a spline swept straight (degree 1 one way, its two rows the same
+/// curve moved by one vector): the curve and the direction.
+fn extruded(v: &Value) -> Option<Extr> {
+    let n = Nurbs::read(v)?;
+    let (nu, nv) = (n.pts.len(), n.pts[0].len());
+    let size = n.pts.iter().flatten().map(|p| norm(*p)).fold(1.0, f64::max);
+    let tol = 1e-7 * size;
+    let same = |a: V3, b: V3| norm(sub(a, b)) <= tol;
+    if n.dv == 1 && nv == 2 {
+        let dv = sub(n.pts[0][1], n.pts[0][0]);
+        if norm(dv) > tol && (0..nu).all(|i| same(sub(n.pts[i][1], n.pts[i][0]), dv) && (n.w[i][1] - n.w[i][0]).abs() < 1e-9) {
+            return Some(Extr { pts: n.pts.iter().map(|r| r[0]).collect(), w: n.w.iter().map(|r| r[0]).collect(), deg: n.du, knots: n.ku.clone(), dir: unit(dv) });
+        }
+    }
+    if n.du == 1 && nu == 2 {
+        let du = sub(n.pts[1][0], n.pts[0][0]);
+        if norm(du) > tol && (0..nv).all(|j| same(sub(n.pts[1][j], n.pts[0][j]), du) && (n.w[1][j] - n.w[0][j]).abs() < 1e-9) {
+            return Some(Extr { pts: n.pts[0].clone(), w: n.w[0].clone(), deg: n.dv, knots: n.kv.clone(), dir: unit(du) });
+        }
+    }
+    None
 }

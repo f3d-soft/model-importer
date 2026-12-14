@@ -79,7 +79,7 @@ impl Prim {
                     Some(Prim::Circ(c, r, a1, (a0 - a1).rem_euclid(2.0 * PI)))
                 }
             }
-            Ent::Ellipse { .. } => None,
+            Ent::Ellipse { .. } | Ent::Spline { .. } => None,
         }
     }
     /// The parameter of a point on it (0..1 along a straight piece, the angle turned along an
