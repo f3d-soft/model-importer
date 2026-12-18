@@ -102,6 +102,8 @@ pub struct Rebuilt {
     /// What its check allowed: volume (mm3) and box (mm).
     pub slack: f64,
     pub tol: f64,
+    /// How Fusion's timeline went into it, when it was replayed: how many steps.
+    pub replayed: Option<usize>,
 }
 
 /// The commands of one body's script, every feature's name (and a reference to one by name)
@@ -128,7 +130,21 @@ fn prefixed(cmds: &[Value], prefix: &str) -> Vec<Value> {
 
 /// One body (`part`, the design holding only it; `orig`, it as SolidCraft measures the import):
 /// recognised, built on its own at each level and checked by its volume and box.
-pub fn one_body(part: &Doc, tsv: &str, specs: &[(f64, String)], orig: &Body, orig_skin: Option<Skin>, native_name: &str, ev: &mut dyn Eval, cancelled: &dyn Fn() -> bool) -> Result<Rebuilt, String> {
+pub fn one_body(part: &Doc, tsv: &str, specs: &[(f64, String)], orig: &Body, orig_skin: Option<Skin>, native_name: &str, timeline: Option<&Value>, ev: &mut dyn Eval, cancelled: &dyn Fn() -> bool) -> Result<Rebuilt, String> {
+    // Fusion's own timeline first, replayed step by step, when it can be; checked as any rebuild
+    if let Some(t) = timeline {
+        match replayed(t, orig, orig_skin, native_name, ev) {
+            Ok(r) => return Ok(r),
+            Err(e) => {
+                if e == OUT_OF_TIME {
+                    return Err(e);
+                }
+                if std::env::var_os("MI_DEBUG").is_some() {
+                    eprintln!("replay: {e}");
+                }
+            }
+        }
+    }
     let cadir = part.geometry_json()?;
     let samples = part.face_samples();
     let b = brep::load_text(&cadir, tsv, Some(&samples))?;
@@ -216,7 +232,7 @@ pub fn one_body(part: &Doc, tsv: &str, specs: &[(f64, String)], orig: &Body, ori
                         match faces {
                             _ if com_off > com_tol => format!("the rebuild's centre of mass is {com_off:.4} mm off"),
                             Err(e) => format!("the rebuild didn't match: {e}"),
-                            Ok(()) => return Ok(Rebuilt { cmds, level, pockets: plan.pockets.len(), holes: plan.holes.len(), slack, tol }),
+                            Ok(()) => return Ok(Rebuilt { cmds, level, pockets: plan.pockets.len(), holes: plan.holes.len(), slack, tol, replayed: None }),
                         }
                     }
                     [one] => format!("the rebuild didn't match: volume {:.3} mm3 against {:.3} mm3, box off by {:.3} mm", one.volume, orig.volume, bbox_gap(&one.bbox, &orig.bbox)),
@@ -228,6 +244,56 @@ pub fn one_body(part: &Doc, tsv: &str, specs: &[(f64, String)], orig: &Body, ori
         }
     }
     Err(first_err.unwrap_or_else(|| "no plan".into()))
+}
+
+/// The body as Fusion's timeline (`timeline`, the design's full decode) builds it, replayed as
+/// the app replays it, checked against the original (`orig`) by its volume, box, centre of mass
+/// and faces: nothing is left off, so the check is a close one.
+fn replayed(timeline: &Value, orig: &Body, orig_skin: Option<Skin>, native_name: &str, ev: &mut dyn Eval) -> Result<Rebuilt, String> {
+    if ev.elapsed_ms() > BUDGET_MS {
+        return Err(OUT_OF_TIME.into());
+    }
+    let mut cmds = crate::replay::script(timeline, native_name)?;
+    // (a step naming no profile takes every one its sketch holds, as the app does)
+    for c in cmds.iter_mut() {
+        if matches!(c["command"].as_str(), Some("solid.extrude" | "solid.revolve")) && c["params"]["profiles"].is_null() {
+            c["params"]["profiles"] = json!("auto");
+        }
+    }
+    let script = json!({"commands": cmds});
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(d) = std::env::var_os("MI_DUMP") {
+        let _ = std::fs::write(std::path::Path::new(&d).join("replay.json"), serde_json::to_vec_pretty(&script).unwrap_or_default());
+    }
+    let doc = crate::translate::translate(&script, None, native_name, Level::Off).map_err(|e| format!("not translated: {e}"))?;
+    let bytes = crate::container::design(&doc, &[])?;
+    let m = ev.measure(&bytes).map_err(|e| format!("SolidCraft could not build it: {e}"))?;
+    if m.get("error").is_some() {
+        return Err(format!("SolidCraft could not build it: {}", m["error"]));
+    }
+    let slack = (orig.volume * 5e-4).max(0.02);
+    let tol = 0.02;
+    let diag = d3([orig.bbox[0], orig.bbox[1], orig.bbox[2]], [orig.bbox[3], orig.bbox[4], orig.bbox[5]]);
+    match bodies_of(&m).as_slice() {
+        [one] if (one.volume - orig.volume).abs() <= slack && bbox_gap(&one.bbox, &orig.bbox) <= tol => {
+            if let (Some(a), Some(b)) = (one.com, orig.com) {
+                if d3(a, b) > 0.005 + diag * slack / orig.volume.max(1e-9) {
+                    return Err(format!("the replay's centre of mass is {:.4} mm off", d3(a, b)));
+                }
+            }
+            if let Some(o) = orig_skin {
+                let n = skin(ev, &one.name)?;
+                if (n.area - o.area).abs() > (o.area * 1e-3).max(0.05) || d3(n.centre, o.centre) > 0.02 + 1e-4 * diag {
+                    return Err(format!("the replay's faces differ: area {:.3} mm2 against {:.3} mm2", n.area, o.area));
+                }
+            }
+            let steps = cmds.iter().filter(|c| c["command"].as_str().is_some_and(|x| x.starts_with("solid."))).count();
+            Ok(Rebuilt { cmds, level: Level::Off, pockets: 0, holes: 0, slack, tol, replayed: Some(steps) })
+        }
+        [one] => Err(format!("the replay didn't match: volume {:.3} mm3 against {:.3} mm3, box off by {:.3} mm", one.volume, orig.volume, bbox_gap(&one.bbox, &orig.bbox))),
+        [] => Err("the replay has no solid".into()),
+        more => Err(format!("the replay came out as {} separate solids", more.len())),
+    }
 }
 
 /// What the rebuild made of the design.
@@ -281,6 +347,13 @@ pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dy
     };
     let places = doc.placements();
     let specs = doc.thread_specs();
+    // (Fusion's timeline, replayed for a design of one body drawn where it is shown, as the app
+    // replays it)
+    let timeline = if ids.len() == 1 && imported.len() == 1 && places.iter().all(|(_, at)| *at == IDENTITY) && std::env::var_os("MI_NO_REPLAY").is_none() {
+        doc.design_json().ok()
+    } else {
+        None
+    };
     let mut taken = vec![false; imported.len()];
     let mut lines = Vec::new();
     let mut rebuilt: Vec<(Rebuilt, Vec<Copy>)> = Vec::new();
@@ -369,10 +442,14 @@ pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dy
                 continue;
             }
         };
-        match one_body(&part, &tsv, &specs, &alone, alone_skin, PLACEHOLDER, ev, cancelled) {
+        match one_body(&part, &tsv, &specs, &alone, alone_skin, PLACEHOLDER, timeline.as_ref(), ev, cancelled) {
             Ok(r) => {
                 for c in &copies {
-                    lines.push((c.name.clone(), Ok(format!("native ({} pocket(s), {} hole(s))", r.pockets, r.holes))));
+                    let how = match r.replayed {
+                        Some(n) => format!("native (Fusion's timeline replayed, {n} step(s))"),
+                        None => format!("native ({} pocket(s), {} hole(s))", r.pockets, r.holes),
+                    };
+                    lines.push((c.name.clone(), Ok(how)));
                 }
                 rebuilt.push((r, copies));
             }
@@ -403,7 +480,7 @@ pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dy
                 n += 1;
             }
             prefixes.push(prefix.clone());
-            let native = recognise::native_body_name(&c.name);
+            let native = c.name.clone();
             let cmds: Vec<Value> = r.cmds.iter().map(|x| renamed(x, PLACEHOLDER, &native)).collect();
             t.set_level(r.level);
             for x in prefixed(&cmds, &prefix) {
@@ -439,7 +516,7 @@ pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dy
     for (r, copies) in &rebuilt {
         for c in copies {
             let orig = imported.iter().find(|b| b.name == c.name).ok_or("a rebuilt body lost")?;
-            let native = recognise::native_body_name(&c.name);
+            let native = c.name.clone();
             let b = got.iter().find(|b| b.name == native).ok_or_else(|| format!("{native} isn't in the rebuilt design"))?;
             // (as its own check allowed, and a little for the placement's rounding)
             if (b.volume - orig.volume).abs() > r.slack * 1.01 + 1e-6 * orig.volume || bbox_gap(&b.bbox, &orig.bbox) > r.tol + 1e-3 {

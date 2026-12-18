@@ -10,12 +10,17 @@ instead of a plain imported solid.
 ## What it does
 
 1. Reads the file with [cadmpeg](https://github.com/cadmpeg/cadmpeg) and opens it as an Import, as
-   SolidCraft opens a STEP file.
-2. Works out each body's stock (a block at any angle, a turned profile, stacked plate sections) and
+   SolidCraft opens a STEP file. Bodies take the name Fusion shows for the design (or the file's
+   name, for a design Fusion never saved under a name of its own).
+2. For a one-body Fusion design, replays **Fusion's own timeline**: its sketches on their planes,
+   extrudes (one way or symmetric, drafted, or starting off the sketch plane), revolves, fillets,
+   chamfers, shells and mirrors, in Fusion's order and under Fusion's names. A design whose timeline
+   holds a step the replay can't make yet goes on to step 3.
+3. Otherwise works out each body's stock (a block at any angle, a turned profile, stacked plate sections) and
    its features, and writes them into the design as SolidCraft features. Plate outlines may have
    spline walls (drawn with Fusion's own control points), and free-form surfaces that are really
    flat, round, conical, spherical or toroidal are read as those shapes.
-3. Checks every rebuilt body with a test build in SolidCraft before the design opens: volume, size,
+4. Checks every rebuilt body with a test build in SolidCraft before the design opens: volume, size,
    centre of mass and faces. A body that does not check stays imported, with the reason in the
    import report.
 

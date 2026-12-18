@@ -36,6 +36,9 @@ enum Geo {
     /// Counter-clockwise from `a` to `b` round `c`.
     Arc { id: String, a: P, b: P, c: P },
     Closed { id: String, centre: P, r: f64, major: Option<P> },
+    /// A spline from its first control point to its last (clamped), its control polygon
+    /// standing in for it where loops are measured.
+    Spline { id: String, a: P, b: P, poles: Vec<P> },
 }
 
 impl Sketch {
@@ -240,6 +243,22 @@ fn sketch_command(s: &mut Sketch, cmd: &str, p: &Value) -> Result<(), String> {
                 s.line(opp, im, true);
                 s.line(n1, n0, true);
             }
+        }
+        "sketch.spline.control_knots" => {
+            let pts: Vec<P> = p["points"].as_array().ok_or_else(bad)?.iter().map(pt).collect::<Option<_>>().ok_or_else(bad)?;
+            let deg = p["degree"].as_u64().ok_or_else(bad)?;
+            let knots: Vec<f64> = p["knots"].as_array().ok_or_else(bad)?.iter().map(num).collect::<Option<_>>().ok_or_else(bad)?;
+            if pts.len() < 2 || knots.len() != pts.len() + deg as usize + 1 {
+                return Err(bad());
+            }
+            let idx: Vec<usize> = pts.iter().map(|q| s.generic_point(*q)).collect();
+            let id = s.next('s');
+            let mut nurbs = json!({"knots": knots});
+            if let Some(w) = p["weights"].as_array() {
+                nurbs["weights"] = json!(w);
+            }
+            s.curves.push(json!({"id": id, "type": "spline", "control": true, "degree": deg, "nurbs": nurbs, "pts": idx, "construction": false}));
+            s.geo.push(Geo::Spline { id, a: pts[0], b: pts[pts.len() - 1], poles: pts });
         }
         "sketch.rectangle.two_point" => {
             let (a, b) = (pt(&p["p0"]).ok_or_else(bad)?, pt(&p["p1"]).ok_or_else(bad)?);
@@ -553,6 +572,13 @@ fn polygon(curves: &[(&Geo, bool)]) -> Vec<P> {
                 }
                 out.extend(pts);
             }
+            Geo::Spline { poles, .. } => {
+                if *rev {
+                    out.extend(poles.iter().rev().take(poles.len() - 1));
+                } else {
+                    out.extend(poles.iter().take(poles.len() - 1));
+                }
+            }
             Geo::Closed { centre, r, major, .. } => {
                 let (u, v) = match major {
                     Some(m) => {
@@ -592,6 +618,12 @@ fn inside(p: P, poly: &[P]) -> bool {
 /// The sketch's closed loops, outer boundaries with the loops directly inside them as holes, as
 /// `whole_boundaries` profiles. Refused for curves that don't close into simple loops.
 fn profiles(s: &Sketch) -> Result<Value, String> {
+    profiles_of(s, false)
+}
+
+/// As `profiles`; `loose`: curves that don't close into a loop are passed over, as the app
+/// passes them over when a command names no profile.
+fn profiles_of(s: &Sketch, loose: bool) -> Result<Value, String> {
     let mut loops: Vec<Vec<(&Geo, bool)>> = Vec::new();
     let mut open: Vec<&Geo> = Vec::new();
     for g in &s.geo {
@@ -601,7 +633,7 @@ fn profiles(s: &Sketch) -> Result<Value, String> {
         }
     }
     let ends = |g: &Geo| match g {
-        Geo::Line { a, b, .. } | Geo::Arc { a, b, .. } => (*a, *b),
+        Geo::Line { a, b, .. } | Geo::Arc { a, b, .. } | Geo::Spline { a, b, .. } => (*a, *b),
         Geo::Closed { .. } => unreachable!(),
     };
     let mut used = vec![false; open.len()];
@@ -612,9 +644,14 @@ fn profiles(s: &Sketch) -> Result<Value, String> {
         used[i] = true;
         let (start, mut at) = ends(open[i]);
         let mut chain = vec![(open[i], false)];
+        let mut closed = true;
         while !same(at, start) {
             let next = (0..open.len()).find(|&j| !used[j] && { let (a, b) = ends(open[j]); same(a, at) || same(b, at) });
             let Some(j) = next else {
+                if loose {
+                    closed = false;
+                    break;
+                }
                 return Err(format!("sketch {}: curves that don't close into a loop", s.name));
             };
             used[j] = true;
@@ -623,7 +660,9 @@ fn profiles(s: &Sketch) -> Result<Value, String> {
             at = if rev { a } else { b };
             chain.push((open[j], rev));
         }
-        loops.push(chain);
+        if closed {
+            loops.push(chain);
+        }
     }
     let polys: Vec<Vec<P>> = loops.iter().map(|l| polygon(l)).collect();
     let areas: Vec<f64> = polys.iter().map(|p| area(p).abs()).collect();
@@ -654,7 +693,7 @@ fn profiles(s: &Sketch) -> Result<Value, String> {
         let mut v: Vec<String> = loops[k]
             .iter()
             .map(|(g, _)| match g {
-                Geo::Line { id, .. } | Geo::Arc { id, .. } | Geo::Closed { id, .. } => id.clone(),
+                Geo::Line { id, .. } | Geo::Arc { id, .. } | Geo::Closed { id, .. } | Geo::Spline { id, .. } => id.clone(),
             })
             .collect();
         v.sort();
@@ -679,7 +718,7 @@ fn profiles(s: &Sketch) -> Result<Value, String> {
             .enumerate()
             .filter(|(k, _)| depth(*k) % 2 == 0)
             .map(|(_, l)| l.iter().map(|(g, _)| match g {
-                Geo::Line { id, .. } | Geo::Arc { id, .. } | Geo::Closed { id, .. } => id.clone(),
+                Geo::Line { id, .. } | Geo::Arc { id, .. } | Geo::Closed { id, .. } | Geo::Spline { id, .. } => id.clone(),
             }).collect())
             .collect();
         return Ok(json!({"type": "curves", "loops": ordered}));
@@ -709,6 +748,19 @@ fn operation(v: &Value) -> &str {
         "intersect" => "intersect",
         other => other,
     }
+}
+
+/// The profiles a command names (`[{loops: [{curves, outer}, ...]}, ...]`, each region by its
+/// outer loop and its holes), as the app keeps them: each region's outer curves, the holes found
+/// again when the design opens. `None`: the command names none.
+fn named_profiles(v: &Value) -> Option<Value> {
+    let regions = v.as_array()?;
+    let mut loops = Vec::new();
+    for r in regions {
+        let outer = r["loops"].as_array()?.iter().find(|l| l["outer"] == true)?;
+        loops.push(outer["curves"].clone());
+    }
+    Some(json!({"type": "curves", "loops": loops}))
 }
 
 fn names(v: &Value) -> Value {
@@ -820,11 +872,21 @@ impl Translator {
                 if let Some(c) = p["corner"].as_str() {
                     extent.insert("corner".into(), json!(c));
                 }
+                if let Some(o) = num(&p["start_offset"]) {
+                    extent.insert("start_offset".into(), json!(text(o)));
+                }
                 f.insert("type".into(), json!("extrude"));
                 f.insert("sketch".into(), json!(sid));
                 f.insert("extent".into(), Value::Object(extent));
                 f.insert("operation".into(), json!(operation(&p["operation"])));
-                f.insert("profiles".into(), profiles(&self.finished[k])?);
+                f.insert("profiles".into(), match named_profiles(&p["profiles"]) {
+                    Some(v) => v,
+                    // ("auto": every profile the sketch holds, as the app keeps a command naming
+                    // none: its closed loops, or all of them where the curves don't close into
+                    // simple loops)
+                    None if p["profiles"] == "auto" => profiles_of(&self.finished[k], true).unwrap_or_else(|_| json!({"type": "all"})),
+                    None => profiles(&self.finished[k])?,
+                });
                 if operation(&p["operation"]) == "new_body" {
                     Self::new_body_names(&mut f, p);
                 } else {
@@ -844,11 +906,28 @@ impl Translator {
                 f.insert("join_profile_arcs".into(), json!(true));
                 f.insert("join_profile_curves".into(), json!(true));
                 f.insert("operation".into(), json!(operation(&p["operation"])));
-                f.insert("profiles".into(), json!({"type": "all"}));
+                f.insert("profiles".into(), named_profiles(&p["profiles"]).unwrap_or_else(|| json!({"type": "all"})));
+                // (a revolve both ways isn't written yet)
+                if !p["direction"].is_null() {
+                    return Err(bad());
+                }
                 if operation(&p["operation"]) == "new_body" {
                     Self::new_body_names(&mut f, p);
                 } else {
                     f.insert("targets".into(), names(&p["targets"]));
+                }
+                self.push(f, &p["name"]);
+            }
+            "solid.shell" => {
+                f.insert("type".into(), json!("shell"));
+                f.insert("body".into(), p["body"].clone());
+                f.insert("faces".into(), p["faces"].clone());
+                f.insert("thickness".into(), json!(text(num(&p["thickness"]).ok_or_else(bad)?)));
+                match p["direction"].as_str() {
+                    None | Some("inside") => {}
+                    Some(d) => {
+                        f.insert("direction".into(), json!(d));
+                    }
                 }
                 self.push(f, &p["name"]);
             }

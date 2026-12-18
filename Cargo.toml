@@ -1,7 +1,7 @@
 [package]
 name = "model-importer"
 description = "Model Importer: a SolidCraft importer that opens Fusion 360 designs (.f3d, .f3z), Alibre Design parts (.ad_prt) and STEP files (.step, .stp) from File > Open"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 license = "Apache-2.0"
 

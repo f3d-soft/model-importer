@@ -22,6 +22,10 @@ mod hull;
 #[path = "shared/recognise.rs"]
 #[allow(dead_code, clippy::all)]
 pub mod recognise;
+// The converter's replay of Fusion's timeline, shared with the app.
+#[path = "shared/replay.rs"]
+#[allow(dead_code, clippy::all)]
+pub mod replay;
 
 use serde_json::{json, Value};
 
@@ -99,6 +103,11 @@ fn f3z_names(archive: &[u8]) -> Vec<(String, String)> {
     out
 }
 
+/// `n` as a STEP string holds it: ASCII, no quote.
+fn step_text(n: &str) -> String {
+    n.chars().map(|c| if c == '\'' { '`' } else if c.is_ascii() && !c.is_ascii_control() { c } else { '?' }).collect()
+}
+
 /// `step` with each linked part's member-file name made its Fusion name.
 fn rename_parts(step: Vec<u8>, names: &[(String, String)]) -> Vec<u8> {
     if names.is_empty() {
@@ -123,6 +132,12 @@ pub fn import(name: &str, bytes: Vec<u8>, ev: Option<&mut dyn rebuild::Eval>, pr
     let mut solids = doc.solids();
     progress(0.2, "Writing its geometry");
     let step = rename_parts(doc.step()?, &names);
+    // (a body cadmpeg could give no name takes the name Fusion shows for the design's
+    // component, or the file's where Fusion keeps none, as the app names it)
+    let step = match replay::design_name(&doc.native_json(), &stem(name)) {
+        Some(n) => rename_parts(step, &[("'cadmpeg_model'".to_string(), format!("'{}'", step_text(&n)))]),
+        None => step,
+    };
     let blob = container::step_blob(&step);
     let base = import_design(name, &blob);
     let blobs = vec![(blob, step)];

@@ -214,6 +214,16 @@ impl Doc {
         out
     }
 
+    /// The file's own layer as cadmpeg reads it (CADIR JSON's "native": Fusion's component names).
+    pub fn native_json(&self) -> serde_json::Value {
+        serde_json::json!({ "native": serde_json::to_value(&self.ir.native).unwrap_or_default() })
+    }
+
+    /// The design layer, Fusion's timeline with it, as the replay reads it (CADIR JSON's "design").
+    pub fn design_json(&self) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({ "design": serde_json::to_value(&self.ir.design).map_err(|e| e.to_string())? }))
+    }
+
     /// The faces' geometry as the recogniser's loader reads it (CADIR JSON's "geometry").
     pub fn geometry_json(&self) -> Result<String, String> {
         Ok(serde_json::json!({ "geometry": serde_json::to_value(&self.ir.geometry).map_err(|e| e.to_string())? }).to_string())
