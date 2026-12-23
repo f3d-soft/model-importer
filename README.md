@@ -14,7 +14,8 @@ instead of a plain imported solid.
    name, for a design Fusion never saved under a name of its own).
 2. For a one-body Fusion design, replays **Fusion's own timeline**: its sketches on their planes,
    extrudes (one way or symmetric, drafted, or starting off the sketch plane), revolves, fillets,
-   chamfers, shells and mirrors, in Fusion's order and under Fusion's names. A design whose timeline
+   chamfers, shells, offset faces, mirrors, circular patterns, combines, threads and text, in Fusion's
+   order and under Fusion's names. A design whose timeline
    holds a step the replay can't make yet goes on to step 3.
 3. Otherwise works out each body's stock (a block at any angle, a turned profile, stacked plate sections) and
    its features, and writes them into the design as SolidCraft features. Plate outlines may have
@@ -23,9 +24,14 @@ instead of a plain imported solid.
 4. Checks every rebuilt body with a test build in SolidCraft before the design opens: volume, size,
    centre of mass and faces. A body that does not check stays imported, with the reason in the
    import report.
+5. Reads the original a second way. Where the two volumes differ by more than 0.5 %, the import report
+   says **Check this part**: one of them misread a face, so compare the part with the original. A
+   design with over 4 MB of geometry, or a shape that can't be measured the second way, isn't
+   compared.
 
 Assemblies are rebuilt part by part: each part once where its component draws it, then placed where
-the assembly puts it. Hidden bodies are left out, as Fusion shows the design. Alibre parts come in at
+the assembly puts it. An assembly of linked designs saved as `.f3d` doesn't hold their parts: export
+it from Fusion as an `.f3z`, which does. Hidden bodies are left out, as Fusion shows the design. Alibre parts come in at
 their true size whatever unit they were saved in.
 
 Some surfaces can't be read yet (some of the procedural surfaces in Alibre parts). A body missing
@@ -49,7 +55,7 @@ a time.
 - It runs SolidCraft's test builds of its own result (`evaluate`), in a private session apart from
   your designs and files. It has no network access and reads only the file you open.
 
-Needs SolidCraft 0.60.1 or newer, on Windows, macOS or Linux (it is a WebAssembly plugin).
+Needs SolidCraft 0.70.0 or newer (0.69.1 and earlier can leave the ball end off a handle), on Windows, macOS or Linux (it is a WebAssembly plugin).
 
 ## Building
 

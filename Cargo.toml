@@ -1,7 +1,7 @@
 [package]
 name = "model-importer"
 description = "Model Importer: a SolidCraft importer that opens Fusion 360 designs (.f3d, .f3z), Alibre Design parts (.ad_prt) and STEP files (.step, .stp) from File > Open"
-version = "0.5.0"
+version = "0.7.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -16,14 +16,16 @@ getrandom = "0.4"
 sha2 = "0.10"
 crc32fast = "1"
 miniz_oxide = "0.8"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+ruzstd = "0.9"
 # cadmpeg, as the app links it (pinned to one commit), with its Fusion and STEP codecs.
 # An importer may be up to 64 MiB, so the full cadmpeg fits without slimming.
-cadmpeg-registry = { git = "https://github.com/cadmpeg/cadmpeg", rev = "d0e427b37af8f4ef1879f222bb6baca9fd31a31d", default-features = false, features = ["f3d", "step", "alibre", "sat"] }
-cadmpeg-core = { git = "https://github.com/cadmpeg/cadmpeg", rev = "d0e427b37af8f4ef1879f222bb6baca9fd31a31d" }
-cadmpeg-ir = { git = "https://github.com/cadmpeg/cadmpeg", rev = "d0e427b37af8f4ef1879f222bb6baca9fd31a31d" }
-cadmpeg-container = { git = "https://github.com/cadmpeg/cadmpeg", rev = "d0e427b37af8f4ef1879f222bb6baca9fd31a31d" }
-cadmpeg-measure = { git = "https://github.com/cadmpeg/cadmpeg", rev = "d0e427b37af8f4ef1879f222bb6baca9fd31a31d" }
-cadmpeg-tessellate = { git = "https://github.com/cadmpeg/cadmpeg", rev = "d0e427b37af8f4ef1879f222bb6baca9fd31a31d" }
+cadmpeg-registry = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c", default-features = false, features = ["f3d", "step", "alibre", "sat"] }
+cadmpeg-core = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c" }
+cadmpeg-ir = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c" }
+cadmpeg-container = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c" }
+cadmpeg-measure = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c" }
+cadmpeg-tessellate = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c" }
 
 [profile.release]
 opt-level = "s"

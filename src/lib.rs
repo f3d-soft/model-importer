@@ -26,6 +26,12 @@ pub mod recognise;
 #[path = "shared/replay.rs"]
 #[allow(dead_code, clippy::all)]
 pub mod replay;
+// Fusion's text as SolidCraft's, shared with the app.
+#[path = "shared/text.rs"]
+#[allow(dead_code, clippy::all)]
+pub mod text;
+#[path = "shared/urn.rs"]
+pub mod urn;
 
 use serde_json::{json, Value};
 
@@ -130,6 +136,10 @@ pub fn import(name: &str, bytes: Vec<u8>, ev: Option<&mut dyn rebuild::Eval>, pr
     let mut doc = cadmem::load(bytes)?;
     doc.drop_hidden();
     let mut solids = doc.solids();
+    // (an assembly whose parts are all linked designs: there is nothing here to open)
+    if doc.bodies() == 0 {
+        return Err("this file holds no bodies. If it is an assembly of linked designs, open those designs, or export the assembly from Fusion as an .f3z, which carries them".into());
+    }
     progress(0.2, "Writing its geometry");
     let step = rename_parts(doc.step()?, &names);
     // (a body cadmpeg could give no name takes the name Fusion shows for the design's
@@ -185,6 +195,14 @@ pub fn import(name: &str, bytes: Vec<u8>, ev: Option<&mut dyn rebuild::Eval>, pr
                     "code": "open-import",
                 }));
             }
+            // (a rebuild is checked against the import, so it would share the import's mistake)
+            if let Some(d) = &out.doubt {
+                items.push(json!({
+                    "severity": "degraded", "title": "Check this part", "subject": subject,
+                    "message": format!("The original was read in two ways that differ ({d}), so its shape may be wrong. Compare it with the original."),
+                    "code": "shape-in-doubt",
+                }));
+            }
             for (body, how) in &out.lines {
                 match how {
                     Ok(_) => native += 1,
@@ -201,7 +219,9 @@ pub fn import(name: &str, bytes: Vec<u8>, ev: Option<&mut dyn rebuild::Eval>, pr
         }
     }
     progress(0.97, "Making the design");
-    let design = container::design(&document, &blobs)?;
+    // (a design with no import left in it needs no file kept for one)
+    let kept = document["features"].as_array().is_some_and(|f| f.iter().any(|f| f["type"] == "import"));
+    let design = container::design(&document, if kept { &blobs } else { &[] })?;
     if doc.hidden_left_out > 0 {
         items.push(json!({
             "severity": "info",

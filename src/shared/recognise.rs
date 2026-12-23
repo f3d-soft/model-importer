@@ -221,8 +221,16 @@ pub fn sc_size(name: &str) -> Option<(String, f64)> {
         (num(&n[2..])?, format!("Tr{}", &n[2..]))
     } else if n.starts_with('M') && n.len() > 1 && n.as_bytes()[1].is_ascii_digit() {
         (num(&n[1..])?, n.to_string())
-    } else if n.contains(" UNC") || n.contains(" UNF") || n.contains(" UNEF") {
+    } else if n.contains(" UNC") || n.contains(" UNF") || n.contains(" UNEF") || n.ends_with(" UN") || n.contains(" UN-") || n.contains(" UNS") {
         let size = n.split('-').next()?.trim();
+        // (a number size as Fusion writes it, "5-40 UNC", without the "#": a whole number up to
+        // 12 with a fine pitch, 20 or more threads an inch; the inch sizes from 1 in are coarser)
+        let tpi = n.split('-').nth(1).and_then(|t| t.split_whitespace().next()).and_then(|t| t.parse::<f64>().ok());
+        let gauge = !size.starts_with('#') && size.parse::<u32>().is_ok_and(|k| k <= 12) && tpi.is_some_and(|t| t >= 20.0);
+        if gauge {
+            let k = size.parse::<f64>().ok()?;
+            return Some((format!("#{n}"), (0.060 + 0.013 * k) * 25.4));
+        }
         let inch = if let Some(k) = size.strip_prefix('#') {
             0.060 + 0.013 * k.parse::<f64>().ok()?
         } else if let Some((a, b)) = size.split_once('/') {

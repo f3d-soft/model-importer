@@ -50,6 +50,25 @@ pub fn load(bytes: Vec<u8>) -> Result<Doc, String> {
     // (an Alibre part made from an imported file: its body, as the ACIS it keeps it in)
     let unit_scale = crate::alibre::unit_scale(&bytes);
     let bytes = crate::alibre::imported_body(&bytes).unwrap_or(bytes);
+    match read(&bytes, unit_scale) {
+        // An assembly saved with a linked design named only by its version URN, which cadmpeg
+        // refuses: read a copy with that name completed.
+        Err(e) if e.contains("version-context asset GUID") => match crate::urn::bare_urn_copy(&bytes, unzstd) {
+            Some(whole) => read(&whole, unit_scale).map_err(|e2| format!("{e} (and with the linked designs' names completed: {e2})")),
+            None => Err(e),
+        },
+        r => r,
+    }
+}
+
+fn unzstd(packed: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    ruzstd::decoding::StreamingDecoder::new(packed).ok()?.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+fn read(bytes: &[u8], unit_scale: Option<f64>) -> Result<Doc, String> {
     let demand = DecodeDemand::everything();
     let options = DecodeOptions { demand, policy: DecodePolicy { limits: ResourceLimits::desktop() }, strictness: Default::default() };
     let catalog = InputCatalog::with_builtins();
@@ -279,6 +298,31 @@ impl Doc {
         Ok((out, volume))
     }
 
+    /// Each body's volume (mm3) as cadmpeg measures it, or, where it can't confirm which way some
+    /// faces look, its reading by their senses when that by their loops agrees; None for a body
+    /// with neither.
+    pub fn volumes(&self) -> Option<Vec<Option<f64>>> {
+        let v = serde_json::to_value(self.measure(false).ok()?).ok()?;
+        let one = |b: &serde_json::Value| {
+            let vol = &b["volume"];
+            if let Some(x) = vol["value"].as_f64().filter(|_| vol["status"] == "measured") {
+                return Some(x.abs());
+            }
+            let get = |r: &str| vol["candidates"].as_array()?.iter().find(|c| c["reading"] == r).and_then(|c| c["value"].as_f64());
+            let (a, b) = (get("face_sense")?, get("loop_winding")?);
+            ((a - b).abs() <= 1e-6 * a.abs().max(1.0) && a.abs() > 0.0).then_some(a.abs())
+        };
+        Some(v["bodies"].as_array()?.iter().map(one).collect())
+    }
+
+    /// The one body's volume, where there is one (`volumes`).
+    pub fn lone_volume(&self) -> Option<f64> {
+        match self.volumes()?.as_slice() {
+            [v] => *v,
+            _ => None,
+        }
+    }
+
     /// For each face cadmpeg can mesh: up to 120 points on it and the mesh's area (mm2).
     pub fn face_samples(&self) -> serde_json::Value {
         use cadmpeg_tessellate::{Options, Tessellator};
@@ -306,6 +350,11 @@ impl Doc {
             out.insert(f.id.to_string(), serde_json::json!({"points": pts, "normals": nrm, "area": area, "tri_pts": tri_pts, "tris": tris}));
         }
         serde_json::Value::Object(out)
+    }
+
+    /// Every body, sheets and wires too.
+    pub fn bodies(&self) -> usize {
+        self.ir.geometry.bodies.len()
     }
 
     pub fn solids(&self) -> usize {

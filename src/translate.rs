@@ -28,6 +28,8 @@ struct Sketch {
     alias: HashMap<String, usize>,
     /// Constraints the script states (equal, coincident, symmetry...), resolved to indices.
     explicit: Vec<Value>,
+    /// Texts: their words, font and place; SolidCraft draws the letters.
+    links: Vec<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -191,6 +193,22 @@ fn add_arc(s: &mut Sketch, start: P, end: P, centre: P, clockwise: bool, three_p
 fn sketch_command(s: &mut Sketch, cmd: &str, p: &Value) -> Result<(), String> {
     let bad = || format!("{cmd} with parameters the translator does not read: {p}");
     match cmd {
+        "sketch.text" => {
+            let mut src = json!({"type": "text", "text": p["text"], "at": pt(&p["at"]).ok_or_else(bad)?, "height": num(&p["height"]).ok_or_else(bad)?, "angle": num(&p["angle"]).unwrap_or(0.0).to_radians()});
+            if p["font"].is_string() {
+                src["font"] = p["font"].clone();
+            }
+            let mut style = Map::new();
+            for k in ["align", "bold", "letter_spacing"] {
+                if !p[k].is_null() && p[k] != "left" {
+                    style.insert(k.into(), p[k].clone());
+                }
+            }
+            if !style.is_empty() {
+                src["style"] = Value::Object(style);
+            }
+            s.links.push(json!({"id": format!("j{}", s.links.len() + 1), "kind": "text", "source": src}));
+        }
         "sketch.line" => {
             let pts: Vec<P> = p["points"].as_array().ok_or_else(bad)?.iter().map(pt).collect::<Option<_>>().ok_or_else(bad)?;
             if pts.len() < 2 {
@@ -755,6 +773,10 @@ fn operation(v: &Value) -> &str {
 /// again when the design opens. `None`: the command names none.
 fn named_profiles(v: &Value) -> Option<Value> {
     let regions = v.as_array()?;
+    // (each region by a point inside it)
+    if !regions.is_empty() && regions.iter().all(|r| pt(&r["point"]).is_some()) {
+        return Some(json!({"type": "points", "points": regions.iter().filter_map(|r| pt(&r["point"])).collect::<Vec<_>>()}));
+    }
     let mut loops = Vec::new();
     for r in regions {
         let outer = r["loops"].as_array()?.iter().find(|l| l["outer"] == true)?;
@@ -845,10 +867,13 @@ impl Translator {
             }
             "sketch.finish" => {
                 let s = self.sketch.take().ok_or("sketch.finish with no sketch open")?;
-                let feature = json!({
+                let mut feature = json!({
                     "id": s.id, "name": s.name, "type": "sketch", "suppressed": false, "plane": s.plane,
                     "sketch": {"points": s.points, "curves": s.curves, "constraints": constraints(&s, self.level)},
                 });
+                if !s.links.is_empty() {
+                    feature["sketch"]["links"] = json!(s.links);
+                }
                 self.by_name.insert(s.name.clone(), s.id);
                 self.features.push(feature);
                 let k = self.finished.len();
@@ -884,13 +909,18 @@ impl Translator {
                     // ("auto": every profile the sketch holds, as the app keeps a command naming
                     // none: its closed loops, or all of them where the curves don't close into
                     // simple loops)
+                    // (a text's letters: all of them)
+                    None if !self.finished[k].links.is_empty() => json!({"type": "all"}),
                     None if p["profiles"] == "auto" => profiles_of(&self.finished[k], true).unwrap_or_else(|_| json!({"type": "all"})),
                     None => profiles(&self.finished[k])?,
                 });
                 if operation(&p["operation"]) == "new_body" {
                     Self::new_body_names(&mut f, p);
                 } else {
-                    f.insert("targets".into(), names(&p["targets"]));
+                    // (none named: every body the step meets)
+                    if !p["targets"].is_null() {
+                        f.insert("targets".into(), names(&p["targets"]));
+                    }
                 }
                 self.push(f, &p["name"]);
             }
@@ -914,7 +944,10 @@ impl Translator {
                 if operation(&p["operation"]) == "new_body" {
                     Self::new_body_names(&mut f, p);
                 } else {
-                    f.insert("targets".into(), names(&p["targets"]));
+                    // (none named: every body the step meets)
+                    if !p["targets"].is_null() {
+                        f.insert("targets".into(), names(&p["targets"]));
+                    }
                 }
                 self.push(f, &p["name"]);
             }
@@ -983,7 +1016,17 @@ impl Translator {
                 }
                 if p["modeled"].as_bool() == Some(true) {
                     f.insert("modeled".into(), json!(true));
+                    if p["class"].is_string() {
+                        f.insert("class".into(), p["class"].clone());
+                    }
                 }
+                self.push(f, &p["name"]);
+            }
+            "solid.offset_face" => {
+                f.insert("type".into(), json!("offset_face"));
+                f.insert("body".into(), p["body"].clone());
+                f.insert("faces".into(), p["faces"].clone());
+                f.insert("distance".into(), json!(text(num(&p["distance"]).ok_or_else(bad)?)));
                 self.push(f, &p["name"]);
             }
             "solid.fillet" | "solid.chamfer" => {
@@ -1059,6 +1102,9 @@ impl Translator {
                 f.insert("target".into(), p["target"].clone());
                 f.insert("tools".into(), names(&p["tools"]));
                 f.insert("keep_tools".into(), json!(p["keep_tools"].as_bool().unwrap_or(false)));
+                if p["touching"].is_string() {
+                    f.insert("touching".into(), p["touching"].clone());
+                }
                 self.push(f, &p["name"]);
             }
             "solid.move" => {
@@ -1107,7 +1153,7 @@ fn thread_series(d: &str) -> Option<&'static str> {
     if d.len() > 2 && d[..2].eq_ignore_ascii_case("tr") && d.as_bytes()[2].is_ascii_digit() {
         return Some("trapezoidal");
     }
-    for (tag, s) in [(" UNEF", "unef"), (" UNF", "unf"), (" UNC", "unc")] {
+    for (tag, s) in [(" UNEF", "unef"), (" UNF", "unf"), (" UNC", "unc"), (" UN", "un_constant_pitch")] {
         if d.contains(tag) {
             return Some(s);
         }

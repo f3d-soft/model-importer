@@ -10,6 +10,7 @@ export RUSTFLAGS="--cfg getrandom_backend=\"custom\" --remap-path-prefix=$CARGO_
 cargo build --release --target wasm32-unknown-unknown
 rm -rf dist && mkdir -p dist/model-importer
 wasm-tools component new target/wasm32-unknown-unknown/release/model_importer.wasm -o dist/model-importer/model-importer.wasm
+wasm-tools validate --features all dist/model-importer/model-importer.wasm
 cp plugin.json dist/model-importer/
 python - "$VERSION" <<'PY'
 import os, sys, zipfile

@@ -79,7 +79,7 @@ pub fn bodies_of(v: &Value) -> Vec<Body> {
     for b in m["bodies"].as_array().into_iter().flatten() {
         let g = |k: &str, i: usize| b["bbox"][k][i].as_f64();
         let bb = (|| Some([g("min", 0)?, g("min", 1)?, g("min", 2)?, g("max", 0)?, g("max", 1)?, g("max", 2)?]))();
-        if let (Some(n), Some(vol), Some(bb)) = (b["name"].as_str(), b["volume_mm3"].as_f64(), bb) {
+        if let (Some(n), Some(vol), Some(bb)) = (b["name"].as_str(), b["volume_mm3"].as_f64().filter(|v| v.abs() > 1e-9), bb) {
             let c = &b["center_of_mass"];
             let com = (|| Some([c[0].as_f64()?, c[1].as_f64()?, c[2].as_f64()?]))();
             out.push(Body { name: n.to_string(), volume: vol.abs(), bbox: bb, com });
@@ -131,8 +131,18 @@ fn prefixed(cmds: &[Value], prefix: &str) -> Vec<Value> {
 /// One body (`part`, the design holding only it; `orig`, it as SolidCraft measures the import):
 /// recognised, built on its own at each level and checked by its volume and box.
 pub fn one_body(part: &Doc, tsv: &str, specs: &[(f64, String)], orig: &Body, orig_skin: Option<Skin>, native_name: &str, timeline: Option<&Value>, ev: &mut dyn Eval, cancelled: &dyn Fn() -> bool) -> Result<Rebuilt, String> {
+    let cadir = part.geometry_json()?;
+    let samples = part.face_samples();
+    let read = brep::load_text(&cadir, tsv, Some(&samples));
     // Fusion's own timeline first, replayed step by step, when it can be; checked as any rebuild
     if let Some(t) = timeline {
+        // (the replay places a text on the part's flat faces, and finds a round's edges by its
+        // cylinders)
+        if let Ok(b) = &read {
+            crate::replay::PLANAR.with(|p| *p.borrow_mut() = b.faces.iter().filter_map(|f| f.plane_normal().map(|(o, n)| crate::text::PFace { o, n, tris: f.tris.clone(), area: f.area })).collect());
+            crate::replay::ROUNDS.with(|p| *p.borrow_mut() = b.faces.iter().filter_map(|f| match f.surf { brep::Surf::Cyl { o, a, r } if !f.tris.is_empty() => Some((o, a, r, f.tris.clone())), _ => None }).collect());
+            crate::replay::WORK.with(|w| *w.borrow_mut() = Some(std::path::PathBuf::new()));
+        }
         match replayed(t, orig, orig_skin, native_name, ev) {
             Ok(r) => return Ok(r),
             Err(e) => {
@@ -145,9 +155,7 @@ pub fn one_body(part: &Doc, tsv: &str, specs: &[(f64, String)], orig: &Body, ori
             }
         }
     }
-    let cadir = part.geometry_json()?;
-    let samples = part.face_samples();
-    let b = brep::load_text(&cadir, tsv, Some(&samples))?;
+    let b = read?;
     if b.bodies != 1 {
         return Err(format!("{} bodies where one was asked for", b.bodies));
     }
@@ -246,6 +254,52 @@ pub fn one_body(part: &Doc, tsv: &str, specs: &[(f64, String)], orig: &Body, ori
     Err(first_err.unwrap_or_else(|| "no plan".into()))
 }
 
+/// The replay's script, each text it writes measured by SolidCraft as it comes up.
+fn script_measuring(timeline: &Value, native_name: &str, ev: &mut dyn Eval) -> Result<Vec<Value>, String> {
+    crate::text::KNOWN.with(|k| k.borrow_mut().clear());
+    for _ in 0..40 {
+        crate::text::WANTED.with(|w| *w.borrow_mut() = None);
+        let r = crate::replay::script(timeline, native_name);
+        let Some(p) = crate::text::WANTED.with(|w| w.borrow_mut().take()) else { return r };
+        if ev.elapsed_ms() > BUDGET_MS {
+            return Err(OUT_OF_TIME.into());
+        }
+        let mut got = text_reach(&p, ev);
+        // (a design naming a font that isn't installed opens in the built-in one, unsaid: the
+        // letters then measure as that one's do)
+        if let (Ok(r), true) = (&got, p["font"].is_string()) {
+            let mut plain = p.clone();
+            plain.as_object_mut().map(|o| (o.remove("font"), o.remove("bold")));
+            if text_reach(&plain, ev).is_ok_and(|q| (0..4).all(|k| (q[k] - r[k]).abs() < 1e-6)) {
+                got = Err(format!("SolidCraft has no font {}", p["font"].as_str().unwrap_or_default()));
+            }
+        }
+        crate::text::KNOWN.with(|k| k.borrow_mut().push((p, got)));
+    }
+    Err("too many texts to measure".into())
+}
+
+/// How far a text's letters reach left, right, down and up of where it is written: measured on
+/// a test build of it alone.
+fn text_reach(params: &Value, ev: &mut dyn Eval) -> Result<[f64; 4], String> {
+    let script = json!({"commands": [
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "T"}},
+        {"command": "sketch.text", "params": params},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"sketch": "T", "distance": 1.0, "operation": "new", "body_name": "T", "name": "T"}}
+    ]});
+    let doc = crate::translate::translate(&script, None, "T", Level::Off)?;
+    let m = ev.measure(&crate::container::design(&doc, &[])?)?;
+    let mut r = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
+    for b in bodies_of(&m) {
+        r = [r[0].min(b.bbox[0]), r[1].max(b.bbox[3]), r[2].min(b.bbox[1]), r[3].max(b.bbox[4])];
+    }
+    if !(r.iter().all(|v| v.is_finite()) && r[1] > r[0] && r[3] > r[2]) {
+        return Err(format!("SolidCraft can't write it in {}", params["font"].as_str().unwrap_or("its built-in font")));
+    }
+    Ok(r)
+}
+
 /// The body as Fusion's timeline (`timeline`, the design's full decode) builds it, replayed as
 /// the app replays it, checked against the original (`orig`) by its volume, box, centre of mass
 /// and faces: nothing is left off, so the check is a close one.
@@ -253,13 +307,38 @@ fn replayed(timeline: &Value, orig: &Body, orig_skin: Option<Skin>, native_name:
     if ev.elapsed_ms() > BUDGET_MS {
         return Err(OUT_OF_TIME.into());
     }
-    let mut cmds = crate::replay::script(timeline, native_name)?;
+    let mut cmds = script_measuring(timeline, native_name, ev)?;
+    let threads = crate::replay::THREADS.with(|t| t.borrow().clone());
+    let texts = crate::replay::TEXTS.with(|t| t.borrow().clone());
+    // (a thread Fusion modelled is cut here too, at its class, so the part measures as Fusion's)
+    let mut plain = cmds.clone();
+    for c in cmds.iter_mut().filter(|c| c["command"] == "solid.thread") {
+        if let Some(t) = threads.iter().find(|t| !t.cosmetic && c["params"]["name"] == t.name.as_str()) {
+            c["params"]["modeled"] = json!(true);
+            if let Some(cl) = &t.class {
+                c["params"]["class"] = json!(cl);
+            }
+        }
+    }
     // (a step naming no profile takes every one its sketch holds, as the app does)
-    for c in cmds.iter_mut() {
+    for c in cmds.iter_mut().chain(plain.iter_mut()) {
         if matches!(c["command"].as_str(), Some("solid.extrude" | "solid.revolve")) && c["params"]["profiles"].is_null() {
             c["params"]["profiles"] = json!("auto");
         }
     }
+    // (a thread SolidCraft won't cut is left cosmetic, as the app leaves it, its grooves allowed
+    // for: in the app's test builds a step that fails is left out, so the part only measures wrong)
+    let uncut = threads.iter().any(|t| t.cosmetic);
+    match replay_check(&cmds, &threads, &texts, uncut, orig, orig_skin, native_name, ev) {
+        Err(_) if cmds != plain && ev.elapsed_ms() <= BUDGET_MS => replay_check(&plain, &threads, &texts, true, orig, orig_skin, native_name, ev),
+        r => r,
+    }
+}
+
+/// One replay script built and checked against the original; `uncut`: some thread Fusion cut is
+/// cosmetic in it.
+#[allow(clippy::too_many_arguments)]
+fn replay_check(cmds: &[Value], threads: &[crate::replay::ThreadAllowance], texts: &[crate::text::Read], uncut: bool, orig: &Body, orig_skin: Option<Skin>, native_name: &str, ev: &mut dyn Eval) -> Result<Rebuilt, String> {
     let script = json!({"commands": cmds});
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(d) = std::env::var_os("MI_DUMP") {
@@ -271,8 +350,16 @@ fn replayed(timeline: &Value, orig: &Body, orig_skin: Option<Skin>, native_name:
     if m.get("error").is_some() {
         return Err(format!("SolidCraft could not build it: {}", m["error"]));
     }
-    let slack = (orig.volume * 5e-4).max(0.02);
-    let tol = 0.02;
+    // (SolidCraft's grooves and letters are near Fusion's, not the same to the last digit)
+    let grooves: f64 = threads.iter().map(|t| std::f64::consts::PI * (t.major.max(t.r).powi(2) - t.minor.powi(2)).max(0.0) * (t.t1 - t.t0)).sum();
+    let letters: f64 = texts.iter().map(|t| t.volume).sum();
+    let slack = (orig.volume * 5e-4).max(0.02) + if uncut { 1.0 } else { 0.1 } * grooves + 0.03 * letters;
+    let tol = 0.02 + if uncut { threads.iter().map(|t| t.major - t.r).fold(0.0, f64::max) } else { 0.0 };
+    // (their walls too)
+    let walls = if uncut { 0.3 } else if grooves > 0.0 { 0.05 } else { 0.0 } * orig_skin.map_or(0.0, |o| o.area) + texts.iter().map(|t| if t.h.abs() > 0.0 { 0.05 * t.volume / t.h.abs() } else { 0.0 }).sum::<f64>();
+    // (an original only cadmpeg could measure: a cut thread's flanks, meshed coarsely, can come
+    // out as much again as the face they are cut in)
+    let walls = walls + if orig.com.is_none() { threads.iter().map(|t| std::f64::consts::TAU * t.major.max(t.r) * (t.t1 - t.t0)).sum() } else { 0.0 };
     let diag = d3([orig.bbox[0], orig.bbox[1], orig.bbox[2]], [orig.bbox[3], orig.bbox[4], orig.bbox[5]]);
     match bodies_of(&m).as_slice() {
         [one] if (one.volume - orig.volume).abs() <= slack && bbox_gap(&one.bbox, &orig.bbox) <= tol => {
@@ -283,17 +370,67 @@ fn replayed(timeline: &Value, orig: &Body, orig_skin: Option<Skin>, native_name:
             }
             if let Some(o) = orig_skin {
                 let n = skin(ev, &one.name)?;
-                if (n.area - o.area).abs() > (o.area * 1e-3).max(0.05) || d3(n.centre, o.centre) > 0.02 + 1e-4 * diag {
+                if (n.area - o.area).abs() > (o.area * 1e-3).max(0.05) + walls || d3(n.centre, o.centre) > 0.02 + 1e-4 * diag + diag * walls / o.area.max(1e-9) {
                     return Err(format!("the replay's faces differ: area {:.3} mm2 against {:.3} mm2", n.area, o.area));
                 }
             }
             let steps = cmds.iter().filter(|c| c["command"].as_str().is_some_and(|x| x.starts_with("solid."))).count();
-            Ok(Rebuilt { cmds, level: Level::Off, pockets: 0, holes: 0, slack, tol, replayed: Some(steps) })
+            Ok(Rebuilt { cmds: cmds.to_vec(), level: Level::Off, pockets: 0, holes: 0, slack, tol, replayed: Some(steps) })
         }
         [one] => Err(format!("the replay didn't match: volume {:.3} mm3 against {:.3} mm3, box off by {:.3} mm", one.volume, orig.volume, bbox_gap(&one.bbox, &orig.bbox))),
         [] => Err("the replay has no solid".into()),
         more => Err(format!("the replay came out as {} separate solids", more.len())),
     }
+}
+
+/// A lone body as cadmpeg measures it: its volume, box and faces.
+fn by_cadmpeg(doc: &Doc) -> Option<(f64, [f64; 6], Skin)> {
+    let part = doc.step().and_then(crate::cadmem::load).ok()?;
+    let volume = part.lone_volume()?;
+    let (tsv, _) = part.face_table().ok()?;
+    let b = brep::load_text(&part.geometry_json().ok()?, &tsv, Some(&part.face_samples())).ok()?;
+    let mut bb = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for f in &b.faces {
+        // (a free-form face by points on it: its own box is its control points')
+        let boxed = !matches!(f.surf, brep::Surf::Other(_)) && f.bbox.iter().all(|v| v.is_finite());
+        let corners = [[f.bbox[0], f.bbox[1], f.bbox[2]], [f.bbox[3], f.bbox[4], f.bbox[5]]];
+        let on: Vec<[f64; 3]> = if boxed { corners.to_vec() } else { f.verts.iter().copied().chain(f.mesh.iter().map(|m| m.0)).chain(f.tris.iter().flatten().copied()).collect() };
+        for p in on {
+            for k in 0..3 {
+                bb[k] = bb[k].min(p[k]);
+                bb[k + 3] = bb[k + 3].max(p[k]);
+            }
+        }
+    }
+    let (mut area, mut m) = (0.0, [0.0; 3]);
+    for t in b.faces.iter().flat_map(|f| f.tris.iter()) {
+        let (u, v) = ([0, 1, 2].map(|k| t[1][k] - t[0][k]), [0, 1, 2].map(|k| t[2][k] - t[0][k]));
+        let a = ((u[1] * v[2] - u[2] * v[1]).powi(2) + (u[2] * v[0] - u[0] * v[2]).powi(2) + (u[0] * v[1] - u[1] * v[0]).powi(2)).sqrt() / 2.0;
+        area += a;
+        for k in 0..3 {
+            m[k] += a * (t[0][k] + t[1][k] + t[2][k]) / 3.0;
+        }
+    }
+    (area > 0.0 && b.faces.iter().all(|f| !f.tris.is_empty()) && bb.iter().all(|v| v.is_finite())).then(|| (volume, bb, Skin { area, centre: m.map(|v| v / area) }))
+}
+
+/// The largest STEP whose volumes are read a second time (`import_differs`).
+const CHECKED_STEP: usize = 4 << 20;
+
+/// Where SolidCraft's import isn't the shape cadmpeg reads in the file, said in a line, as the app
+/// says it: each solid cadmpeg can measure must be among the imported ones, by its volume. It
+/// doesn't say which is wrong. None where they agree or nothing can be compared, or where no more
+/// are missing than the `open` ones, which have no volume.
+fn import_differs(read: &[Option<f64>], import: &[Body], open: usize) -> Option<String> {
+    let near = |v: f64| import.iter().map(|b| b.volume.abs()).min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs()));
+    let odd: Vec<(f64, f64)> = read.iter().flatten().filter_map(|&v| Some((v, near(v)?))).filter(|(v, g)| (v - g).abs() > 0.005 * v.max(*g) + 1e-3).collect();
+    let (v, g) = odd.first().filter(|_| odd.len() > open)?;
+    Some(if import.len() == 1 {
+        format!("{v:.3} mm3 as cadmpeg reads it, {g:.3} mm3 as SolidCraft does")
+    } else {
+        let more = if odd.len() > 1 { format!(", nor {} more", odd.len() - 1) } else { String::new() };
+        format!("cadmpeg reads a body of {v:.3} mm3 that isn't among SolidCraft's{more}")
+    })
 }
 
 /// What the rebuild made of the design.
@@ -306,15 +443,17 @@ pub struct Outcome {
     pub bodies: usize,
     /// The import's bodies SolidCraft holds open (faces that didn't come through).
     pub open: usize,
+    /// Where SolidCraft's import isn't the shape cadmpeg reads in the file, if it isn't.
+    pub doubt: Option<String>,
 }
 
 /// The body name a body's script is written with, given each placed copy's own name after.
 const PLACEHOLDER: &str = "\u{1}rebuilt body";
 
-/// `v` with every string equal to `from` made `to`.
+/// `v` with `from` made `to` wherever a string holds it ("<body> (2)" too).
 fn renamed(v: &Value, from: &str, to: &str) -> Value {
     match v {
-        Value::String(s) if s == from => json!(to),
+        Value::String(s) if s.contains(from) => json!(s.replace(from, to)),
         Value::Array(a) => Value::Array(a.iter().map(|x| renamed(x, from, to)).collect()),
         Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), renamed(x, from, to))).collect()),
         _ => v.clone(),
@@ -331,26 +470,53 @@ struct Copy {
 /// it can be: each body where its component draws it, checked there, then a copy placed
 /// wherever the design shows it (as the converter rebuilds an assembly part by part).
 pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dyn Eval, progress: &mut dyn FnMut(f32, &str), cancelled: &dyn Fn() -> bool) -> Result<Outcome, String> {
+    let title = base["name"].as_str().unwrap_or("design").to_string();
     progress(0.25, "Measuring the imported bodies");
     let base_bytes = crate::container::design(base, blobs)?;
     let measured = ev.measure(&base_bytes).map_err(|e| format!("SolidCraft could not open the import: {e}"))?;
-    let imported = bodies_of(&measured);
-    let open = {
+    let mut imported = bodies_of(&measured);
+    let mut open = {
         let m = if measured.get("bodies").is_some() { &measured } else { &measured["measure"] };
-        m["bodies"].as_array().into_iter().flatten().filter(|b| b["volume_mm3"].is_null()).count()
+        m["bodies"].as_array().into_iter().flatten().filter(|b| b["volume_mm3"].as_f64().is_none_or(|v| v.abs() <= 1e-9)).count()
     };
     let ids = doc.solid_ids();
+    // (what follows is checked against this import, so the import is checked first. Not for a
+    // large design: measuring that a second time could use up the import's time or memory)
+    let small = blobs.iter().map(|(_, b)| b.len()).sum::<usize>() <= CHECKED_STEP;
+    let doubt = blobs.first().filter(|_| small && ev.elapsed_ms() < BUDGET_MS / 4).and_then(|(_, step)| crate::cadmem::load(step.clone()).ok()?.volumes()).and_then(|v| import_differs(&v, &imported, open));
+    // (a lone body SolidCraft holds open, as a modelled thread's faces can leave it: it can't be
+    // measured there, so cadmpeg's own measurement stands for it, as in the app)
+    let mut unmeasured = false;
+    let mut mesh_skin = None;
+    if imported.is_empty() && open == 1 && ids.len() == 1 {
+        let m = if measured.get("bodies").is_some() { &measured } else { &measured["measure"] };
+        if let (Some(name), Some((volume, bbox, skin))) = (m["bodies"][0]["name"].as_str(), by_cadmpeg(doc)) {
+            mesh_skin = Some(skin);
+            imported.push(Body { name: name.to_string(), volume, bbox, com: None });
+            unmeasured = true;
+        }
+    }
     // (a lone body's faces read now, while the import is staged)
     let base_skin = match imported.as_slice() {
-        [one] if ids.len() == 1 => skin(ev, &one.name).ok(),
-        _ => None,
+        [one] if ids.len() == 1 && !unmeasured => skin(ev, &one.name).ok(),
+        _ => mesh_skin,
     };
     let places = doc.placements();
     let specs = doc.thread_specs();
     // (Fusion's timeline, replayed for a design of one body drawn where it is shown, as the app
     // replays it)
     let timeline = if ids.len() == 1 && imported.len() == 1 && places.iter().all(|(_, at)| *at == IDENTITY) && std::env::var_os("MI_NO_REPLAY").is_none() {
-        doc.design_json().ok()
+        // (with Fusion's own text records, which hold the words and font, and the finished
+        // part's geometry, which a thread's step is placed on)
+        doc.design_json().ok().map(|mut d| {
+            if d["native"]["f3d"]["sketch_texts"].is_null() {
+                d["native"]["f3d"]["sketch_texts"] = doc.native_json()["native"]["f3d"]["sketch_texts"].clone();
+            }
+            if let Some(g) = doc.geometry_json().ok().and_then(|g| serde_json::from_str::<Value>(&g).ok()) {
+                d["geometry"] = g["geometry"].clone();
+            }
+            d
+        })
     } else {
         None
     };
@@ -399,6 +565,9 @@ pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dy
         let mut ats: Vec<Placement> = places.iter().filter(|(b, _)| b == id).map(|(_, at)| *at).collect();
         if !ats.contains(&IDENTITY) {
             ats.push(IDENTITY);
+        }
+        if unmeasured {
+            copies.push(Copy { name: alone.name.clone(), at: IDENTITY });
         }
         for at in &ats {
             let Some(c) = alone.com else { break };
@@ -463,13 +632,29 @@ pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dy
             }
         }
     }
+    if unmeasured {
+        // (rebuilt, the part is closed; not, it is the import, open as before)
+        if rebuilt.is_empty() {
+            imported.clear();
+        } else {
+            open = 0;
+        }
+    }
     if rebuilt.is_empty() {
-        return Ok(Outcome { document: None, lines, bodies: imported.len() , open });
+        return Ok(Outcome { document: None, lines, bodies: imported.len(), open, doubt });
     }
     progress(0.92, "Putting the rebuilt bodies into the design");
-    let mut t = Translator::new(Some(base), Level::Full);
     let removed: Vec<&str> = rebuilt.iter().flat_map(|(_, cs)| cs.iter().map(|c| c.name.as_str())).collect();
-    t.command("solid.remove", &json!({"bodies": removed, "name": "Imported bodies rebuilt natively"}))?;
+    // (every body rebuilt, and nothing else in the file: the design is its features alone, with no
+    // import before them. SolidCraft would warn of an import it can't close, though it is replaced)
+    let whole = removed.len() == imported.len() && open == 0 && doc.bodies() == ids.len();
+    let base = if whole { None } else { Some(base) };
+    let blobs = if whole { &[][..] } else { blobs };
+    let title = title.as_str();
+    let mut t = Translator::new(base, Level::Full);
+    if !whole {
+        t.command("solid.remove", &json!({"bodies": removed, "name": "Imported bodies rebuilt natively"}))?;
+    }
     let mut prefixes: Vec<String> = Vec::new();
     for (r, copies) in &rebuilt {
         for c in copies {
@@ -483,7 +668,8 @@ pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dy
             let native = c.name.clone();
             let cmds: Vec<Value> = r.cmds.iter().map(|x| renamed(x, PLACEHOLDER, &native)).collect();
             t.set_level(r.level);
-            for x in prefixed(&cmds, &prefix) {
+            // (a lone body's features keep Fusion's own names)
+            for x in if whole && removed.len() == 1 { cmds } else { prefixed(&cmds, &prefix) } {
                 let cmd = x["command"].as_str().unwrap_or_default();
                 t.command(cmd, &x["params"]).map_err(|e| format!("{cmd}: {e}"))?;
             }
@@ -492,7 +678,7 @@ pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dy
             }
         }
     }
-    let document = t.document(Some(base), "design");
+    let document = t.document(base, title);
     // the whole design checked: the same solids as the import, each where it was
     progress(0.95, "Checking the design");
     let bytes = crate::container::design(&document, blobs)?;
@@ -524,7 +710,7 @@ pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dy
             }
         }
     }
-    Ok(Outcome { document: Some(document), lines, bodies: imported.len() , open })
+    Ok(Outcome { document: Some(document), lines, bodies: imported.len(), open, doubt })
 }
 
 /// A box placed by a turn that only swaps and flips axes (and a move): the placed box, or None
@@ -543,4 +729,25 @@ fn placed_box(m: &Placement, bb: &[f64; 6]) -> Option<[f64; 6]> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_import_that_lost_a_ball_is_noticed() {
+        let got = |v: f64| Body { name: "Body".into(), volume: v, bbox: [0.0; 6], com: None };
+        assert!(import_differs(&[Some(11779.26), None], &[got(8159.47)], 0).is_some());
+        assert!(import_differs(&[Some(11779.26), None], &[got(11779.26)], 0).is_none());
+        assert!(import_differs(&[Some(34.39), Some(500.0)], &[got(500.0), got(500.0)], 0).is_some());
+        assert!(import_differs(&[Some(34.39), Some(500.0)], &[got(500.0)], 1).is_none());
+        assert!(import_differs(&[Some(34.39)], &[], 0).is_none());
+    }
+
+    #[test]
+    fn a_body_joined_in_takes_the_parts_name_too() {
+        let v = json!({"body": PLACEHOLDER, "tools": [format!("{PLACEHOLDER} (2)")], "name": "Combine1"});
+        assert_eq!(renamed(&v, PLACEHOLDER, "clip"), json!({"body": "clip", "tools": ["clip (2)"], "name": "Combine1"}));
+    }
 }
