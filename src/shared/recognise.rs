@@ -424,8 +424,29 @@ fn round_side(b: &Brep, f: &Face, line: &Line) -> V3 {
     [0.0; 3]
 }
 
+/// The drafted wall beside a ring round (a cone round its axis, tangent to it) and the radius of the
+/// sharp edge the round took, where the cone meets the flat face across the axis on its other side.
+fn drafted_edge(b: &Brep, f: &Face, line: &Line, c: V3, major: f64, minor: f64) -> Option<(bool, f64)> {
+    let tc = line.t(c);
+    let tp = f.neighbours.iter().find_map(|&j| {
+        let (po, n) = b.faces[j].plane_normal()?;
+        (dot(n, line.d).abs() > 1.0 - ANG && ((line.t(po) - tc).abs() - minor).abs() < TOL).then(|| line.t(po))
+    })?;
+    f.neighbours.iter().find_map(|&j| {
+        let g = &b.faces[j];
+        let Surf::Cone { o, a, r, half } = g.surf else { return None };
+        if half.abs() >= DRAFT_ANG || !Line::of(o, a).same(line) {
+            return None;
+        }
+        let at = |t: f64| r + (t - line.t(o)) * dot(a, line.d) * half.tan();
+        // (the tube's middle is the round's radius from the cone)
+        let gap = (at(tc) - major) * half.cos();
+        ((gap.abs() - minor).abs() < TOL * 2.0).then(|| (g.reversed, at(tp)))
+    })
+}
+
 /// Outside cylinders tangent to two flat faces either side: rounded edges.
-fn edge_fillets(b: &Brep) -> Vec<Fillet> {
+pub fn edge_fillets(b: &Brep) -> Vec<Fillet> {
     let mut out = Vec::new();
     for (i, f) in b.faces.iter().enumerate() {
         let Surf::Cyl { o, a, r } = f.surf else { continue };
@@ -468,6 +489,9 @@ fn edge_fillets(b: &Brep) -> Vec<Fillet> {
                 _ => None,
             }
         });
+        // (a drafted boss's or recess's top edge, a cone round the same axis: the sharp edge is
+        // where the cone meets the flat)
+        let wall = wall.or_else(|| drafted_edge(b, f, &line, c, major, minor).map(|(rev, r)| (rev, r)));
         let Some((is_hole, rh)) = wall else { continue };
         let hole = true;
         let plane = f.neighbours.iter().find_map(|&j| {
@@ -510,6 +534,7 @@ fn edge_fillets(b: &Brep) -> Vec<Fillet> {
                 _ => None,
             }
         });
+        let walls = walls.or_else(|| drafted_edge(b, f, &line, c, major, minor).map(|(_, r)| r));
         let wall = walls.is_some();
         let rw = walls.unwrap_or(major + minor);
 
@@ -864,6 +889,53 @@ pub(crate) fn close_outline(ents: Vec<Ent>, what: &str) -> Result<Vec<Ent>, Stri
 }
 pub(crate) fn face_along_pub(b: &Brep, i: usize, d: V3, u: V3, w: V3) -> Option<Ent> {
     face_along(b, i, d, u, w)
+}
+/// Flat letters standing on, or cut into, a face square to `d`: their outlines in the frame
+/// (`o`, `u`, `w`), read from the walls round them. The letters are the small faces at one of
+/// the `heights` above `o`.
+pub(crate) fn letter_outlines(b: &Brep, o: V3, d: V3, u: V3, w: V3, heights: &[f64]) -> Result<Vec<Vec<Ent>>, String> {
+    let size = |f: &Face| dist([f.bbox[0], f.bbox[1], f.bbox[2]], [f.bbox[3], f.bbox[4], f.bbox[5]]);
+    let mut best: Vec<usize> = Vec::new();
+    for h in heights {
+        let at: Vec<usize> = (0..b.faces.len()).filter(|&i| b.faces[i].plane_normal().is_some_and(|(p, n)| dot(n, d).abs() > 0.999 && (dot(sub(p, o), d) - h).abs() < 1e-3)).collect();
+        if at.len() > best.len() {
+            best = at;
+        }
+    }
+    let mut sizes: Vec<f64> = best.iter().map(|&i| size(&b.faces[i])).collect();
+    sizes.sort_by(|a, c| a.total_cmp(c));
+    let med = sizes.get(sizes.len() / 2).copied().ok_or("no letter faces at the extrude's distance")?;
+    best.retain(|&i| size(&b.faces[i]) <= 6.0 * med + 1e-9);
+    let q2 = |p: V3| [dot(sub(p, o), u), dot(sub(p, o), w)];
+    let (o2, mv) = ([dot(o, u), dot(o, w)], |p: [f64; 2], c: [f64; 2]| [p[0] - c[0], p[1] - c[1]]);
+    let mut out = Vec::new();
+    for i in best {
+        let mut ents = Vec::new();
+        for &k in &b.faces[i].neighbours {
+            let f = &b.faces[k];
+            let e = match &f.extr {
+                Some(e) if dot(e.dir, d).abs() > 1.0 - ANG => {
+                    let p2: Vec<[f64; 2]> = e.pts.iter().map(|p| q2(*p)).collect();
+                    let whole = Ent::Spline { p: p2.clone(), w: e.w.clone(), deg: e.deg, k: e.knots.clone() };
+                    let (k0, k1) = (e.knots[0], e.knots[e.knots.len() - 1]);
+                    let snap = |t: f64| e.knots.iter().copied().find(|x| (x - t).abs() < 1e-7 * (k1 - k0)).unwrap_or(t);
+                    let ts: Vec<f64> = f.verts.iter().map(|q| snap(spl_near(&whole, q2(*q)).0)).collect();
+                    let (t0, t1) = (ts.iter().copied().fold(f64::INFINITY, f64::min), ts.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+                    let (t0, t1) = if t1 - t0 < 1e-9 * (k1 - k0) || !t0.is_finite() { (k0, k1) } else { (t0, t1) };
+                    spl_piece(&p2, &e.w, e.deg, &e.knots, t0, t1)
+                }
+                _ => face_along(b, k, d, u, w).map(|e| match e {
+                    Ent::Line(a, c) => Ent::Line(mv(a, o2), mv(c, o2)),
+                    Ent::Arc { s, e, m } => Ent::Arc { s: mv(s, o2), e: mv(e, o2), m: mv(m, o2) },
+                    Ent::Circle { c, r } => Ent::Circle { c: mv(c, o2), r },
+                    e => e,
+                }),
+            };
+            ents.push(e.ok_or("a letter with a wall that isn't straight")?);
+        }
+        out.push(close(ents, "a letter")?);
+    }
+    Ok(out)
 }
 pub(crate) fn frame_of_pub(d: V3) -> (V3, V3) {
     frame_of(d)
@@ -5114,7 +5186,7 @@ pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
     radii.sort_by_key(|x| x.2);
     for (k, (r, g2, pass)) in radii.iter().enumerate() {
         let edges: Vec<Value> = plan.fillets.iter().filter(|f| (f.r - r).abs() < 1e-6 && f.g2 == *g2 && f.pass == *pass).map(|f| p3(f.at)).collect();
-        let mut p = json!({"edges": edges, "radius": r6(*r), "tangent_chain": *pass > 0, "body": body, "name": format!("Fillet {} r{:.3}", k + 1, r)});
+        let p = json!({"edges": edges, "radius": r6(*r), "tangent_chain": *pass > 0, "body": body, "name": format!("Fillet {} r{:.3}", k + 1, r)});
         // (a curvature-continuous round is made circular: SolidCraft's curvature fillet takes off
         // what a circular one of its radius does and doesn't build round a corner, so the check
         // allows for what Fusion's took off beyond that; see `g2_volume`)
@@ -7601,28 +7673,6 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
             cuts.push(SideCut { o: mul(e, e0), x, y, len: e1 - e0, ents });
         }
     }
-    // a sloped wall starts or ends a layer, flat face there or not (a wall straight up to a
-    // height and drafted above it)
-    for &i in &walls {
-        let f = &b.faces[i];
-        let sloped = match f.surf {
-            Surf::Plane { n, .. } => dot(n, d).abs() >= ANG,
-            Surf::Cone { .. } => true,
-            _ => false,
-        };
-        if sloped {
-            let ts: Vec<f64> = f.verts.iter().map(|p| dot(*p, d)).collect();
-            for t in [ts.iter().copied().fold(f64::INFINITY, f64::min), ts.iter().copied().fold(f64::NEG_INFINITY, f64::max)] {
-                if t.is_finite() && !levels.iter().any(|l| (l - t).abs() < TOL) {
-                    levels.push(t);
-                }
-            }
-        }
-    }
-    if levels.len() < 2 || walls.is_empty() {
-        return Err("not a plate".into());
-    }
-    levels.sort_by(|a, b| a.total_cmp(b));
     let span0 = |i: usize| {
         let f = &b.faces[i];
         // a round wall's own length along its axis (its corners may all be at one end)
@@ -7652,9 +7702,9 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
         }
         // (and a flat wall runs on across a rounded edge left off for later, a round along
         // the wall square to d: a flange whose top edges are rounded deeper than its middle)
-        let flat = matches!(b.faces[i].surf, Surf::Plane { n, .. } if dot(n, d).abs() < ANG);
+        let flat = matches!(b.faces[i].surf, Surf::Plane { n, .. } if dot(n, d).abs() < DRAFT);
         let wl = match b.faces[i].surf {
-            Surf::Cyl { o: wo, a: wa, .. } => Some(Line::of(wo, wa)),
+            Surf::Cyl { o: wo, a: wa, .. } | Surf::Cone { o: wo, a: wa, .. } => Some(Line::of(wo, wa)),
             _ if flat => None,
             _ => return (t0, t1),
         };
@@ -7688,6 +7738,29 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
         }
         (t0, t1)
     };
+    // a sloped wall starts or ends a layer, flat face there or not (a wall straight up to a
+    // height and drafted above it)
+    for &i in &walls {
+        let f = &b.faces[i];
+        let sloped = match f.surf {
+            Surf::Plane { n, .. } => dot(n, d).abs() >= ANG,
+            Surf::Cone { .. } => true,
+            _ => false,
+        };
+        if sloped {
+            // (run on across a rounded edge, as its layer is)
+            let (t0, t1) = span(i);
+            for t in [t0, t1] {
+                if t.is_finite() && !levels.iter().any(|l| (l - t).abs() < TOL) {
+                    levels.push(t);
+                }
+            }
+        }
+    }
+    if levels.len() < 2 || walls.is_empty() {
+        return Err("not a plate".into());
+    }
+    levels.sort_by(|a, b| a.total_cmp(b));
     // A bore along d that ends inside another bore across it (between levels, its end in
     // that bore's space) is a hole drilled into it: the holes take it, run on into the space.
     let in_cross_bore = |p: V3| {

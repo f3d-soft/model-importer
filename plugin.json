@@ -1,7 +1,7 @@
 {
   "id": "model-importer",
   "name": "File Importer",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Opens Fusion 360 designs (.f3d, .f3z), Alibre Design parts (.ad_prt) and STEP files (.step, .stp) from File > Open, rebuilt as editable features where it can.",
   "capabilities": [
     "formats@0.2",

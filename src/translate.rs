@@ -927,11 +927,16 @@ impl Translator {
             "solid.revolve" => {
                 let (sid, _) = self.sketch_ref(&p["sketch"])?;
                 let ax = &p["axis"];
-                let (o, d) = (pt3(&ax["origin"]).ok_or_else(bad)?, pt3(&ax["dir"]).ok_or_else(bad)?);
+                // (a line of the step's own sketch, by its id, or a line in space)
+                let axis = match ax.as_str() {
+                    Some(l) if l.strip_prefix('l').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) => json!({"type": "sketch_line", "curve": l}),
+                    Some(_) => return Err(bad()),
+                    None => json!({"type": "line", "origin": pt3(&ax["origin"]).ok_or_else(bad)?, "dir": pt3(&ax["dir"]).ok_or_else(bad)?}),
+                };
                 f.insert("type".into(), json!("revolve"));
                 f.insert("sketch".into(), json!(sid));
                 f.insert("angle".into(), json!(p["angle"].as_str().map(String::from).or_else(|| num(&p["angle"]).map(|a| format!("{} deg", text(a)))).unwrap_or_else(|| "360 deg".into())));
-                f.insert("axis".into(), json!({"type": "line", "origin": o, "dir": d}));
+                f.insert("axis".into(), axis);
                 f.insert("convention".into(), json!("sketch_normal"));
                 f.insert("join_profile_arcs".into(), json!(true));
                 f.insert("join_profile_curves".into(), json!(true));
@@ -962,6 +967,13 @@ impl Translator {
                         f.insert("direction".into(), json!(d));
                     }
                 }
+                self.push(f, &p["name"]);
+            }
+            "solid.scale" => {
+                f.insert("type".into(), json!("scale"));
+                f.insert("bodies".into(), names(&p["bodies"]));
+                f.insert("factor".into(), json!(text(num(&p["factor"]).ok_or_else(bad)?)));
+                f.insert("origin".into(), json!(pt3(&p["origin"]).ok_or_else(bad)?));
                 self.push(f, &p["name"]);
             }
             "solid.cylinder" => {

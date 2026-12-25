@@ -347,6 +347,7 @@ pub fn load_text(text: &str, tsv_text: &str, samples: Option<&Value>) -> Result<
                 .collect();
         }
     }
+    unmeasured_from_corners(&mut faces);
     let mut bbox = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     for f in &faces {
         for i in 0..3 {
@@ -431,6 +432,23 @@ fn free_fit(faces: &mut [Face], samples: &Value) {
         faces[fi].refit = true;
         // (its span and sweep from the whole mesh, as for a face cadmpeg couldn't measure)
         faces[fi].ax = (f64::NAN, f64::NAN);
+    }
+}
+
+/// A round face cadmpeg could neither measure nor mesh (a hole a modelled thread breaks into,
+/// say): its span along its axis from its corners. The finished part is checked, so a corner
+/// short of the face's end shows there.
+fn unmeasured_from_corners(faces: &mut [Face]) {
+    for f in faces.iter_mut() {
+        let (Surf::Cyl { o, a, .. } | Surf::Cone { o, a, .. }) = f.surf else { continue };
+        if f.ax.0.is_finite() && f.ax.1.is_finite() {
+            continue;
+        }
+        let ts = || f.verts.iter().map(|p| dot(sub(*p, o), a));
+        let (lo, hi) = (ts().fold(f64::INFINITY, f64::min), ts().fold(f64::NEG_INFINITY, f64::max));
+        if hi - lo > 1e-6 {
+            f.ax = (lo, hi);
+        }
     }
 }
 
