@@ -13,6 +13,8 @@ pub mod translate;
 // The converter's recogniser, shared with the app.
 #[path = "shared/alibre.rs"]
 pub mod alibre;
+#[path = "shared/bends.rs"]
+mod bends;
 #[path = "shared/brep.rs"]
 #[allow(dead_code, clippy::all)]
 pub mod brep;

@@ -1119,9 +1119,22 @@ impl Translator {
                 f.insert("path_sketch".into(), json!(pid));
                 f.insert("path".into(), p["path"].clone());
                 f.insert("whole_curves".into(), json!(true));
-                f.insert("profiles".into(), json!({"type": "all"}));
+                // (held parallel is written another way in the file: not known yet)
+                if !p["orientation"].is_null() && p["orientation"] != "perpendicular" {
+                    return Err(bad());
+                }
+                f.insert("profiles".into(), named_profiles(&p["profiles"]).unwrap_or_else(|| json!({"type": "all"})));
                 f.insert("operation".into(), json!(operation(&p["operation"])));
-                Self::new_body_names(&mut f, p);
+                if operation(&p["operation"]) == "new_body" {
+                    Self::new_body_names(&mut f, p);
+                } else {
+                    if !p["targets"].is_null() {
+                        f.insert("targets".into(), names(&p["targets"]));
+                    }
+                    if p["touching"].is_string() {
+                        f.insert("touching".into(), p["touching"].clone());
+                    }
+                }
                 self.push(f, &p["name"]);
             }
             "solid.mirror" => {

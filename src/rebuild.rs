@@ -120,6 +120,14 @@ fn prefixed(cmds: &[Value], prefix: &str) -> Vec<Value> {
                 c["params"][key] = json!(format!("{prefix}: {n}"));
             }
         }
+        // (a loft's sections)
+        if let Some(secs) = c["params"]["sections"].as_array_mut() {
+            for sec in secs {
+                if let Some(n) = sec["sketch"].as_str().map(String::from) {
+                    sec["sketch"] = json!(format!("{prefix}: {n}"));
+                }
+            }
+        }
         if let Some(fs) = c["params"]["features"].as_array().cloned() {
             c["params"]["features"] = json!(fs.iter().map(|v| v.as_str().map(|n| json!(format!("{prefix}: {n}"))).unwrap_or(v.clone())).collect::<Vec<_>>());
         }
