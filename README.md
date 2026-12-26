@@ -14,7 +14,7 @@ instead of a plain imported solid.
    name, for a design Fusion never saved under a name of its own).
 2. For a one-body Fusion design, replays **Fusion's own timeline**: its sketches on their planes,
    extrudes (one way or symmetric, drafted, or starting off the sketch plane), revolves, fillets,
-   chamfers, shells, offset faces, mirrors, circular patterns, combines, threads and text, in Fusion's
+   chamfers, shells, offset faces, mirrors, circular patterns, combines, lofts between sketch outlines, threads and text, in Fusion's
    order and under Fusion's names. A design whose timeline
    holds a step the replay can't make yet goes on to step 3.
 3. Otherwise works out each body's stock (a block at any angle, a turned profile, stacked plate sections) and

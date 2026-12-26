@@ -269,6 +269,73 @@ fn step_bodies<'a>(d: &Design<'a>, v: &'a Value) -> Option<Vec<&'a str>> {
     (!out.is_empty() && !unknown).then_some(out)
 }
 
+/// In `ONE_OF`, for the n-th body started: every body that ends up in the finished one.
+const FAMILY: usize = 1000;
+
+/// Fusion's own number for a finished body, or for one a later step used up.
+fn body_no(id: &str) -> Option<usize> {
+    id.strip_prefix("f3d:brep:entity#")?.parse().ok()
+}
+
+/// The numbers of the bodies a selection names, used up later or not.
+fn body_nos(sel: &Value) -> Vec<usize> {
+    let picks = sel["picks"]["value"].as_array().into_iter().flatten();
+    picks.flat_map(|p| p["resolved"].as_array().into_iter().flatten()).filter(|r| r["kind"] == "body").filter_map(|r| body_no(r["value"].as_str()?)).collect()
+}
+
+/// The bodies a step names as those it works on, by number (empty: it names none).
+fn step_nos(kind: &str, v: &Value) -> Vec<usize> {
+    match kind {
+        "combine" => body_nos(&v["target"]),
+        "pattern" if v["seeds"]["kind"] == "bodies" => body_nos(&v["seeds"]["bodies"]),
+        _ => body_nos(&v["output"]["boolean"]["targets"]),
+    }
+}
+
+/// The bodies that end up in the finished `solid`: itself, and those joined to it or cut from it
+/// on the way, by number.
+fn family(d: &Design, solid: &str) -> Vec<usize> {
+    let Some(own) = body_no(solid) else { return Vec::new() };
+    // (another finished body that shows is not part of this one)
+    let others: Vec<usize> = d.geom["bodies"].as_array().into_iter().flatten().filter(|b| b["kind"] == "solid" && b["visible"] != false).filter_map(|b| body_no(b["id"].as_str()?)).filter(|n| *n != own).collect();
+    let mut fam = vec![own];
+    loop {
+        let was = fam.len();
+        for f in d.order.iter().filter_map(|id| d.feats.get(id)).filter(|f| f["suppressed"]["value"] != true) {
+            let op = &f["definition"]["operation"];
+            let v = &op["value"];
+            let nos = if op["kind"] == "combine" {
+                let mut t = body_nos(&v["target"]);
+                if !t.iter().any(|n| fam.contains(n)) {
+                    continue;
+                }
+                t.extend(body_nos(&v["tools"]));
+                t
+            } else if v["output"]["boolean"]["op"]["kind"] == "join" {
+                body_nos(&v["output"]["boolean"]["targets"])
+            } else {
+                continue;
+            };
+            if nos.iter().any(|n| fam.contains(n)) {
+                for n in nos {
+                    if !fam.contains(&n) && !others.contains(&n) {
+                        fam.push(n);
+                    }
+                }
+            }
+        }
+        if fam.len() == was {
+            return fam;
+        }
+    }
+}
+
+/// The names of the features a pattern or mirror copies. None when one of them isn't known.
+fn seed_names(d: &Design, v: &Value) -> Option<Vec<String>> {
+    let picks = v["seeds"]["features"]["picks"]["value"].as_array()?;
+    picks.iter().map(|p| d.feats.get(p["target"]["value"].as_str()?)?["name"].as_str().map(String::from)).collect()
+}
+
 /// For a design of several bodies, the ways the timeline might make one of them: the n-th body a
 /// step starts (in timeline order) paired with a finished solid it could become. Empty for a
 /// design of one body.
@@ -285,6 +352,12 @@ pub fn body_candidates(cadir: &Value) -> Vec<(usize, String)> {
         return Vec::new();
     }
     let mut c = Vec::new();
+    // (a body others were joined into: all of them followed together, first)
+    for s in &solids {
+        if family(&d, s).len() > 1 {
+            c.push((FAMILY, s.clone()));
+        }
+    }
     for k in 0..starts.min(6) {
         for s in &solids {
             c.push((k, s.clone()));
@@ -589,10 +662,16 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
     // (every body made so far by name, in order, joined in or not: Fusion numbers them so)
     let mut made: Vec<String> = Vec::new();
     // (one body of several, a piece of one split across a plane: the body it was till then)
-    let mut whole: Option<&str> = ONE_OF.with(|o| o.borrow().clone()).and_then(|(_, solid)| split_from(&d, &solid));
+    let mut whole: Option<&str> = ONE_OF.with(|o| o.borrow().clone()).and_then(|(k, solid)| split_from(&d, k, &solid));
     let cut_from = whole;
+    // (one body others are joined into: all their numbers)
+    let fam: Vec<usize> = ONE_OF.with(|o| o.borrow().clone()).filter(|(k, _)| *k == FAMILY).map_or(Vec::new(), |(_, s)| family(&d, &s));
     // (after a split into pattern halves: the finished half kept)
     let mut kept_half: Option<String> = None;
+    // (its side: a point on the plane, and the way to it)
+    let mut kept_side: Option<(V3, V3)> = None;
+    // (edges a round takes as one loop: the point given, and the other half's left out)
+    let mut twins: Vec<[V3; 2]> = Vec::new();
     for id in &d.order {
         let Some(f) = d.feats.get(id) else { continue };
         if f["suppressed"]["value"] == true {
@@ -627,8 +706,36 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 if v["output"]["boolean"]["kind"] == "new_body" {
                     let this = starts;
                     starts += 1;
-                    if this != k {
+                    if k == FAMILY {
+                        if !fam.contains(&(this + 1)) {
+                            // (another body: its number kept)
+                            made.push(String::new());
+                            continue;
+                        }
+                    } else if this != k {
                         continue;
+                    }
+                } else if let Some(seeds) = (kind == "pattern" && v["seeds"]["kind"] == "features").then(|| seed_names(&d, v)).flatten().filter(|s| !s.is_empty()) {
+                    // (copies of features: on this body when those are)
+                    let here = seeds.iter().filter(|s| c.iter().any(|x| x["params"]["name"] == s.as_str())).count();
+                    if here == 0 {
+                        continue;
+                    }
+                    if here < seeds.len() {
+                        stop = Some(format!("{name}: copies of features on two bodies"));
+                        break;
+                    }
+                } else if let Some(nos) = Some(step_nos(kind, v)).filter(|n| k == FAMILY && !n.is_empty()) {
+                    if !nos.iter().any(|n| fam.contains(n)) {
+                        continue;
+                    }
+                    if v["output"]["boolean"]["op"]["kind"] != "cut" && !nos.iter().all(|n| fam.contains(n)) {
+                        stop = Some(format!("{name}: a step on two bodies"));
+                        break;
+                    }
+                    if bodies == 0 {
+                        stop = Some(format!("{name}: a step on a body made before it"));
+                        break;
                     }
                 } else if !sole {
                     match step_bodies(&d, v) {
@@ -640,7 +747,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                         }
                         Some(bs) if !bs.contains(&solid.as_str()) => continue,
                         // (a cut through several: here, through this one)
-                        Some(_) if v["output"]["boolean"]["op"]["kind"] == "cut" => {}
+                        Some(_) if v["output"]["boolean"]["op"]["kind"] == "cut" || kind == "split" => {}
                         Some(_) => {
                             stop = Some(format!("{name}: a step on two bodies"));
                             break;
@@ -651,10 +758,17 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                                 continue;
                             }
                         }
+                        // (one that names other bodies, used up since)
+                        None if body_no(&solid).is_some_and(|own| {
+                            let nos = step_nos(kind, v);
+                            !nos.is_empty() && !nos.contains(&own)
+                        }) => continue,
                         // (and otherwise by where its profile and picks lie)
                         None => match body_by_place(&d, v) {
                             Some(b) if b == solid => {}
                             Some(_) => continue,
+                            // (on this one, as far as can be told: the check catches one that isn't)
+                            None if bodies > 0 => {}
                             None => {
                                 stop = Some(format!("{name}: a step on one of {starts} bodies"));
                                 break;
@@ -668,8 +782,10 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
         match op["kind"].as_str().unwrap_or("") {
             // (sketches are drawn with the features that use them; planes are in the sketches;
             // a one-body design's component, placed where it was drawn, needs no step)
-            "sketch" | "datum" | "place" => {}
+            "sketch" | "datum" | "place" | "joint" | "rigid_group" => {}
             "native" if ["f3d:NewComponent", "f3d:Position", "f3d:Ground", "f3d:A917FE80-93D6-45AD-B741-93BB1ACA5E61", "f3d:Canvas"].contains(&op["value"]["kind"].as_str().unwrap_or("")) => {}
+            // (a joint's own point or a joint cadmpeg couldn't read: nothing in the shape)
+            "unresolved" if matches!(op["value"]["family"].as_str(), Some("datum" | "joint" | "place")) => {}
             "extrude" => {
                 n += 1;
                 let v = &op["value"];
@@ -785,7 +901,8 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 if out["body"]["kind"] != "solid" {
                     return Err(format!("{name}: a surface extrude"));
                 }
-                let mut merge = false;
+                let mut merge: Vec<String> = Vec::new();
+                let mut on_one = body.to_string();
                 let (operation, targets): (&str, Option<Value>) = match out["boolean"]["kind"].as_str().unwrap_or("") {
                     "new_body" => ("new", None),
                     "apply" => {
@@ -798,14 +915,10 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                         };
                         // (a join that takes in every body made so far: into the first, then the
                         // others joined to it)
-                        let all = o2 == "join" && bodies > 1 && out["boolean"]["targets"]["picks"]["value"].as_array().is_some_and(|ps| ps.len() == bodies);
-                        // (a step on one body of several, while they are apart: that one)
-                        let on = if bodies > 1 && !all { live_body(&out["boolean"]["targets"], &made, &extra, body) } else { None };
-                        if bodies != 1 && !all && on.is_none() {
-                            return Err(format!("{name}: a {o2} with {bodies} bodies to choose from"));
-                        }
-                        merge = all;
-                        (o2, Some(json!([on.unwrap_or_else(|| body.to_string())])))
+                        let (rest, on) = acts_on(&out["boolean"]["targets"], o2, bodies, &made, &extra, body).ok_or_else(|| format!("{name}: a {o2} with {bodies} bodies to choose from"))?;
+                        merge = rest;
+                        on_one = on[0].clone();
+                        (o2, Some(json!(on)))
                     }
                     other => return Err(format!("{name}: an extrude that {other}s")),
                 };
@@ -813,7 +926,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 if operation == "new" {
                     if bodies >= 1 {
                         // (another body beside the first, while a later join takes it in)
-                        if ONE_OF.with(|o| o.borrow().is_some()) || HALF_ONLY.with(|h| h.get()) || extra.len() >= 3 {
+                        if ONE_OF.with(|o| o.borrow().is_some()) && fam.is_empty() || HALF_ONLY.with(|h| h.get()) || extra.len() >= 8 {
                             return Err(format!("{name}: a second body"));
                         }
                         new_name = format!("{body} ({})", bodies + 1);
@@ -821,6 +934,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                             extra_from = Some((before, n0, name.clone()));
                         }
                         extra.push(new_name.clone());
+                        whole_starts(&mut c);
                     }
                     made.push(new_name.clone());
                     bodies += 1;
@@ -897,13 +1011,13 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     p["body_name"] = json!(new_name);
                     // (one body of several, from regions apart: one by name, so that later steps
                     // are on it and not on the bodies beside it)
-                    if ONE_OF.with(|o| o.borrow().is_some()) && p["profiles"].as_array().is_some_and(|a| a.len() > 1) {
+                    if (bodies > 1 || ONE_OF.with(|o| o.borrow().is_some())) && p["profiles"].as_array().is_some_and(|a| a.len() > 1) {
                         p["touching"] = json!("one_body");
                     }
                 }
                 // (a body started from several regions may be in pieces until this step meets
                 // them: named by its one name it would take in the first alone)
-                if let Some(t) = targets.filter(|_| merge || bodies != 1 || !started_in_pieces(&c)) {
+                if let Some(t) = targets.filter(|_| !merge.is_empty() || bodies != 1 || !started_in_pieces(&c)) {
                     p["targets"] = t;
                 }
                 // (a draft: Fusion's taper angle, its walls leaning from the start plane)
@@ -936,11 +1050,13 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     p["touching"] = json!("one_body");
                 }
                 c.push(json!({"command": "solid.extrude", "params": p}));
-                if merge {
-                    c.push(json!({"command": "solid.combine", "params": {"target": body, "tools": extra.clone(), "operation": "join", "name": format!("{name} (joins the bodies)")}}));
-                    extra.clear();
-                    extra_from = None;
-                    bodies = 1;
+                if !merge.is_empty() {
+                    let stays = on_one;
+                    c.push(json!({"command": "solid.combine", "params": {"target": stays, "tools": merge, "operation": "join", "touching": "one_body", "name": format!("{name} (joins the bodies)")}}));
+                    joined(&merge, &stays, &mut made, &mut extra, &mut bodies);
+                    if extra.is_empty() {
+                        extra_from = None;
+                    }
                 }
             }
             "revolve" => {
@@ -979,14 +1095,25 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     },
                     other => return Err(format!("{name}: a revolve that {other}s")),
                 };
+                let mut new_name = body.to_string();
+                let (mut merge, mut on) = (Vec::new(), vec![body.to_string()]);
                 if operation == "new" {
                     if bodies >= 1 {
-                        return Err(format!("{name}: a second body"));
+                        // (another body beside the first, while a later join takes it in)
+                        if ONE_OF.with(|o| o.borrow().is_some()) && fam.is_empty() || HALF_ONLY.with(|h| h.get()) || extra.len() >= 8 {
+                            return Err(format!("{name}: a second body"));
+                        }
+                        new_name = format!("{body} ({})", bodies + 1);
+                        if extra.is_empty() {
+                            extra_from = Some((before, n0, name.clone()));
+                        }
+                        extra.push(new_name.clone());
+                        whole_starts(&mut c);
                     }
-                    made.push(body.to_string());
+                    made.push(new_name.clone());
                     bodies += 1;
-                } else if bodies != 1 {
-                    return Err(format!("{name}: a {operation} with {bodies} bodies to choose from"));
+                } else {
+                    (merge, on) = acts_on(&out["boolean"]["targets"], operation, bodies, &made, &extra, body).ok_or_else(|| format!("{name}: a {operation} with {bodies} bodies to choose from"))?;
                 }
                 let sname = format!("{name} profile");
                 // (regions picked by points draw every curve round them; by curves, the merged set)
@@ -1015,20 +1142,28 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     p["profiles"] = pr;
                 }
                 if operation == "new" {
-                    p["body_name"] = json!(body);
-                } else if !started_in_pieces(&c) {
-                    p["targets"] = json!([body]);
+                    p["body_name"] = json!(new_name);
+                } else if !merge.is_empty() || bodies != 1 || !started_in_pieces(&c) {
+                    p["targets"] = json!(on.clone());
                 }
                 if operation == "join" {
                     p["touching"] = json!("one_body");
                 }
                 c.push(json!({"command": "solid.revolve", "params": p}));
+                if !merge.is_empty() {
+                    let stays = on[0].clone();
+                    c.push(json!({"command": "solid.combine", "params": {"target": stays, "tools": merge, "operation": "join", "touching": "one_body", "name": format!("{name} (joins the bodies)")}}));
+                    joined(&merge, &stays, &mut made, &mut extra, &mut bodies);
+                    if extra.is_empty() {
+                        extra_from = None;
+                    }
+                }
             }
             // a shell: the faces it opens, by a point on each face's surface
             // a thread on a cylindrical face, found again by a point halfway along it
             "thread" => {
                 let v = &op["value"];
-                if bodies != 1 {
+                if bodies == 0 {
                     return Err(format!("{name}: no body to thread"));
                 }
                 let sp = &v["spec"];
@@ -1082,6 +1217,110 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
             // bodies made apart, put together: a join of all there are, or a cut that uses up the
             // others (the first body goes on; which of a join's bodies does makes no difference).
             // Bodies that touch only along an edge are one in Fusion, and so kept one here
+            "loft" => {
+                n += 1;
+                let v = &op["value"];
+                let some = |k: &str| v[k].as_array().is_some_and(|a| !a.is_empty());
+                if !v["start"].is_null() || !v["end"].is_null() {
+                    return Err(format!("{name}: a loft to a point"));
+                }
+                if some("guides") || some("cross") || !v["spine"].is_null() {
+                    return Err(format!("{name}: a loft along rails"));
+                }
+                if v["shape"]["closed"]["value"] == true {
+                    return Err(format!("{name}: a loft closed into a ring"));
+                }
+                let out = &v["output"];
+                if out["body"]["kind"] != "solid" {
+                    return Err(format!("{name}: a surface loft"));
+                }
+                let operation = match out["boolean"]["kind"].as_str().unwrap_or("") {
+                    "new_body" => "new",
+                    "apply" => match out["boolean"]["op"]["kind"].as_str().unwrap_or("") {
+                        "cut" => "cut",
+                        "join" => "join",
+                        "intersect" => "intersect",
+                        k => return Err(format!("{name}: a {k} loft")),
+                    },
+                    other => return Err(format!("{name}: a loft that {other}s")),
+                };
+                // the sections first, on the bodies as they are
+                let secs = v["sections"].as_array().filter(|a| a.len() > 1).ok_or(format!("{name}: a loft without its sections"))?;
+                // (Fusion lofts the outsides alone when the outlines don't all have holes)
+                let forms: Vec<Value> = secs.iter().map(|s| one_outline(&s["form"])).collect();
+                let region = |f: &Value| f["picks"]["value"][0]["target"]["value"]["region"].clone();
+                let solid_one = forms.iter().map(region).any(|r| r.is_object() && r["holes"].as_array().is_none_or(|h| h.is_empty()));
+                let mut draw: Vec<Value> = Vec::new();
+                let mut sections: Vec<Value> = Vec::new();
+                for (k, sec) in secs.iter().enumerate() {
+                    if !sec["condition"].is_null() || sec["form"]["kind"] != "profile" {
+                        return Err(format!("{name}: a loft section the replay can't give yet"));
+                    }
+                    if let Some(q) = loft_face(cadir, &sec["form"]) {
+                        let mut f = json!({"face": q.map(r6)});
+                        if bodies == 1 {
+                            f["body"] = json!(body);
+                        }
+                        sections.push(f);
+                        continue;
+                    }
+                    let mut one = json!({"profile": forms[k]});
+                    if solid_one && region(&forms[k])["holes"].is_array() {
+                        one["profile"]["picks"]["value"][0]["target"]["value"]["region"]["holes"] = json!([]);
+                    }
+                    let (sk, curves, regions) = profile_curves(&d, &one, &name)?;
+                    let sname = format!("{name} section {}", k + 1);
+                    let pts = region_points(&d, &one);
+                    let ids = sketch_cmds(&d, &mut draw, sk, &curves, &sname, &name)?;
+                    trim_lines(&mut draw, &one, &ids);
+                    let mut f = json!({"sketch": sname});
+                    if let Some(pts) = pts.filter(|p| p.len() == 1) {
+                        f["profiles"] = json!([{"point": pts[0]}]);
+                    } else if let Some(pr) = profiles_param(&regions, &ids) {
+                        f["profiles"] = pr;
+                    }
+                    sections.push(f);
+                }
+                let mut new_name = body.to_string();
+                let (mut merge, mut on) = (Vec::new(), vec![body.to_string()]);
+                if operation == "new" {
+                    if bodies >= 1 {
+                        // (another body beside the first, while a later join takes it in)
+                        if ONE_OF.with(|o| o.borrow().is_some()) && fam.is_empty() || HALF_ONLY.with(|h| h.get()) || extra.len() >= 8 {
+                            return Err(format!("{name}: a second body"));
+                        }
+                        new_name = format!("{body} ({})", bodies + 1);
+                        if extra.is_empty() {
+                            extra_from = Some((before, n0, name.clone()));
+                        }
+                        extra.push(new_name.clone());
+                        whole_starts(&mut c);
+                    }
+                    made.push(new_name.clone());
+                    bodies += 1;
+                } else {
+                    (merge, on) = acts_on(&out["boolean"]["targets"], operation, bodies, &made, &extra, body).ok_or_else(|| format!("{name}: a {operation} with {bodies} bodies to choose from"))?;
+                }
+                c.extend(draw);
+                let mut p = json!({"sections": sections, "operation": operation, "name": name});
+                if operation == "new" {
+                    p["body_name"] = json!(new_name);
+                } else if !merge.is_empty() || bodies != 1 || !started_in_pieces(&c) {
+                    p["targets"] = json!(on);
+                }
+                if operation == "join" {
+                    p["touching"] = json!("one_body");
+                }
+                c.push(json!({"command": "solid.loft", "params": p}));
+                if !merge.is_empty() {
+                    let stays = on[0].clone();
+                    c.push(json!({"command": "solid.combine", "params": {"target": stays, "tools": merge, "operation": "join", "touching": "one_body", "name": format!("{name} (joins the bodies)")}}));
+                    joined(&merge, &stays, &mut made, &mut extra, &mut bodies);
+                    if extra.is_empty() {
+                        extra_from = None;
+                    }
+                }
+            }
             "combine" => {
                 let v = &op["value"];
                 let k = v["op"]["kind"].as_str().unwrap_or("");
@@ -1095,20 +1334,23 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     let t = body_named(pk, &made, &extra, body).filter(|t| !all.contains(t)).ok_or(format!("{name}: a tool that isn't known"))?;
                     all.push(t);
                 }
-                if all.len() != bodies || all.len() < 2 || (k == "cut" && target != body) {
+                // (the first body goes on when it is one of a join's; else the target does)
+                let stays = if k == "join" && all.iter().any(|b| b == body) { body.to_string() } else { target.clone() };
+                if all.len() < 2 || all.len() > bodies || (stays != body && all.iter().any(|b| b == body)) {
                     return Err(format!("{name}: a {k} of {} bodies of {bodies}", all.len()));
                 }
                 n += 1;
-                let tools: Vec<&String> = all.iter().filter(|b| *b != body).collect();
-                c.push(json!({"command": "solid.combine", "params": {"target": body, "tools": tools, "operation": k, "touching": "one_body", "name": name}}));
-                extra.clear();
-                extra_from = None;
-                bodies = 1;
+                let tools: Vec<String> = all.iter().filter(|b| **b != stays).cloned().collect();
+                c.push(json!({"command": "solid.combine", "params": {"target": stays, "tools": tools, "operation": k, "touching": "one_body", "name": name}}));
+                joined(&tools, &stays, &mut made, &mut extra, &mut bodies);
+                if extra.is_empty() {
+                    extra_from = None;
+                }
             }
             // faces moved along their normals, each picked by a point where it lay before the step
             "offset" => {
                 let v = &op["value"];
-                if bodies != 1 {
+                if bodies == 0 {
                     return Err(format!("{name}: an offset with {bodies} bodies"));
                 }
                 if v["result"]["kind"] != "move" {
@@ -1121,6 +1363,11 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     for pk in set["faces"]["picks"]["value"].as_array().into_iter().flatten() {
                         let fid = pk["resolved"][0]["value"].as_str().filter(|_| pk["resolved"][0]["kind"] == "face").ok_or(format!("{name}: a face that isn't known"))?;
                         let Some((q, m)) = finished_face_point(&d, fid) else {
+                            // (used up by a later step: where the history has it)
+                            if let Some(q) = picked_face(cadir, pk) {
+                                faces.push(json!(q.map(r6)));
+                                continue;
+                            }
                             let lost = offset_by_distance(&c, dist).filter(|p| !faces.contains(p));
                             faces.push(lost.ok_or(format!("{name}: a face the finished part doesn't have"))?);
                             continue;
@@ -1132,13 +1379,14 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     if faces.is_empty() {
                         return Err(format!("{name}: no faces"));
                     }
-                    c.push(json!({"command": "solid.offset_face", "params": {"faces": faces, "distance": r6(dist), "body": body, "name": name}}));
+                    c.push(json!({"command": "solid.offset_face", "params": {"faces": faces, "distance": r6(dist), "name": name}}));
+                    on_the_one(&mut c, bodies, body);
                 }
                 n += 1;
             }
             "shell" => {
                 let v = &op["value"];
-                if bodies != 1 {
+                if bodies == 0 {
                     return Err(format!("{name}: no body to shell"));
                 }
                 let mut faces: Vec<Value> = Vec::new();
@@ -1147,7 +1395,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     // (the plane's own origin may lie on the face's edge, or beside another face: well
                     // inside what the finished part has left of the face, its rim)
                     let inside = || on_flat(v3(&srf["origin"])?, v3(&srf["normal"])?);
-                    let pt = v3(&sd["witness"]["point"]).or_else(inside).or_else(|| v3(&srf["origin"])).ok_or(format!("{name}: a face without a point on it"))?;
+                    let pt = v3(&sd["witness"]["point"]).or_else(inside).or_else(|| picked_face(cadir, sd)).or_else(|| v3(&srf["origin"])).ok_or(format!("{name}: a face without a point on it"))?;
                     faces.push(json!([r6(pt[0]), r6(pt[1]), r6(pt[2])]));
                 }
                 let th = &v["thickness"];
@@ -1160,7 +1408,8 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     "both" | "center" => "both",
                     _ => "inside",
                 };
-                c.push(json!({"command": "solid.shell", "params": {"faces": faces, "thickness": r6(t.abs()), "direction": side, "body": body, "name": name}}));
+                c.push(json!({"command": "solid.shell", "params": {"faces": faces, "thickness": r6(t.abs()), "direction": side, "name": name}}));
+                on_the_one(&mut c, bodies, body);
             }
             // the body made larger or smaller about a point
             "transform_bodies" => {
@@ -1184,7 +1433,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
             // faces taken off, the faces round them run on to close the gap
             "delete_faces" => {
                 let v = &op["value"];
-                if bodies != 1 || v["heal"]["kind"] != "extend" {
+                if bodies == 0 || v["heal"]["kind"] != "extend" {
                     return Err(format!("{name}: a delete_faces step the replay can't make yet"));
                 }
                 // (an earlier round's own face taken off, which leaves its edge sharp again: that
@@ -1232,20 +1481,21 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 }
                 let mut faces: Vec<Value> = Vec::new();
                 for sd in v["faces"]["picks"]["value"].as_array().into_iter().flatten() {
-                    let pt = v3(&sd["witness"]["point"]).or_else(|| v3(&sd["witness"]["surface"]["origin"]).filter(|_| sd["witness"]["surface"]["kind"] == "plane")).ok_or(format!("{name}: a face without a point on it"))?;
+                    let pt = v3(&sd["witness"]["point"]).or_else(|| v3(&sd["witness"]["surface"]["origin"]).filter(|_| sd["witness"]["surface"]["kind"] == "plane")).or_else(|| picked_face(cadir, sd)).ok_or(format!("{name}: a face without a point on it"))?;
                     faces.push(json!(pt.map(r6)));
                 }
                 if faces.is_empty() {
                     return Err(format!("{name}: no faces to delete"));
                 }
                 n += 1;
-                c.push(json!({"command": "face.delete", "params": {"faces": faces, "body": body}}));
+                c.push(json!({"command": "face.delete", "params": {"faces": faces}}));
+                on_the_one(&mut c, bodies, body);
             }
             // rounds and chamfers: on the edges Fusion picked, found again by a point on each
             "fillet" | "chamfer" => {
                 let fillet = op["kind"] == "fillet";
                 let v = &op["value"];
-                if bodies != 1 {
+                if bodies == 0 {
                     return Err(format!("{name}: no body to round"));
                 }
                 if fillet && v["controls"]["corner_style"]["kind"].as_str().is_some_and(|k| k != "rolling_ball") {
@@ -1259,9 +1509,15 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     let mut edges: Vec<Value> = Vec::new();
                     // (edges listed one by one, each with a point on it)
                     if set["edges"]["picks"]["kind"] == "named" {
-                        for sd in set["edges"]["picks"]["value"].as_array().into_iter().flatten() {
-                            let w = v3(&sd["witness"]["point"]).ok_or(format!("{name}: an edge without a point on it"))?;
-                            edges.push(json!([r6(w[0]), r6(w[1]), r6(w[2])]));
+                        let picks = set["edges"]["picks"]["value"].as_array().map(|a| a.as_slice()).unwrap_or_default();
+                        let (pts, tw) = edge_points(cadir, picks);
+                        twins.extend(tw);
+                        for w in pts {
+                            let w = w.ok_or(format!("{name}: an edge without a point on it"))?;
+                            let w = json!([r6(w[0]), r6(w[1]), r6(w[2])]);
+                            if !edges.contains(&w) {
+                                edges.push(w);
+                            }
                         }
                     }
                     let terms = if set["edges"]["picks"]["kind"] == "named" { Vec::new() } else {
@@ -1312,17 +1568,29 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                         // catches a chain that isn't the same)
                         let chained = t["propagation"]["kind"] == "connected";
                         let placed = t["seeds"].as_array().into_iter().flatten().any(|sd| v3(&sd["witness"]["point"]).is_some());
-                        for sd in t["seeds"].as_array().into_iter().flatten() {
-                            let w = match v3(&sd["witness"]["point"]) {
+                        let (pts, tw) = edge_points(cadir, t["seeds"].as_array().map(|a| a.as_slice()).unwrap_or_default());
+                        twins.extend(tw);
+                        for w in pts {
+                            let w = match w {
                                 Some(w) => w,
                                 None if chained && placed => continue,
                                 None => return Err(format!("{name}: an edge without a point on it")),
                             };
-                            edges.push(json!([r6(w[0]), r6(w[1]), r6(w[2])]));
+                            let w = json!([r6(w[0]), r6(w[1]), r6(w[2])]);
+                            if !edges.contains(&w) {
+                                edges.push(w);
+                            }
                         }
                     }
                     if edges.is_empty() {
                         return Err(format!("{name}: no edges"));
+                    }
+                    // (after a split: edges of the half not kept)
+                    if let Some((o, a)) = kept_side {
+                        edges.retain(|e| (0..3).map(|k| (e[k].as_f64().unwrap_or(0.0) - o[k]) * a[k]).sum::<f64>() > -1e-3);
+                        if edges.is_empty() {
+                            continue;
+                        }
                     }
                     let sec = if fillet { &set["section"] } else { set };
                     let size = &sec["size"];
@@ -1331,15 +1599,16 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                             return Err(format!("{name}: a round that isn't circular of one radius"));
                         }
                         let r = amount(&d, &size["value"]).ok_or(format!("{name}: its radius isn't known"))?;
-                        json!({"edges": edges, "radius": r6(r.abs()), "tangent_chain": true, "body": body, "name": name})
+                        json!({"edges": edges, "radius": r6(r.abs()), "tangent_chain": true, "name": name})
                     } else {
                         if size["kind"] != "distance" {
                             return Err(format!("{name}: a chamfer of {}", size["kind"]));
                         }
                         let a = amount(&d, &size["value"]).ok_or(format!("{name}: its distance isn't known"))?;
-                        json!({"edges": edges, "distance": r6(a.abs()), "tangent_chain": true, "body": body, "name": name})
+                        json!({"edges": edges, "distance": r6(a.abs()), "tangent_chain": true, "name": name})
                     };
                     c.push(json!({"command": if fillet { "solid.fillet" } else { "solid.chamfer" }, "params": p}));
+                    on_the_one(&mut c, bodies, body);
                 }
             }
             // a pattern's features turned round an axis
@@ -1379,7 +1648,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
             "split" => {
                 let v = &op["value"];
                 let m = &v["mode"];
-                let keep = SPLIT_KEEP.with(|k| k.borrow().clone()).or_else(|| cut_from.is_some().then(|| ONE_OF.with(|o| o.borrow().as_ref().map(|x| x.1.clone()))).flatten()).ok_or(format!("{name}: a split step the replay can't make yet"))?;
+                let keep = SPLIT_KEEP.with(|k| k.borrow().clone()).or_else(|| cut_from.is_some().then(|| ONE_OF.with(|o| o.borrow().as_ref().map(|x| x.1.clone()))).flatten()).or_else(|| one_shown(cadir)).ok_or(format!("{name}: a split step the replay can't make yet"))?;
                 if bodies != 1 || m["kind"] != "by_tools" || m["tools"]["kind"] != "plane" || m["kept"]["kind"] != "all" {
                     return Err(format!("{name}: a split the replay can't make yet"));
                 }
@@ -1391,8 +1660,34 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     return Err(format!("{name}: the half kept straddles its plane"));
                 }
                 n += 1;
-                c.push(json!({"command": "solid.split_body", "params": {"body": body, "trim_planes": [{"origin": [r6(po[0]), r6(po[1]), r6(po[2])], "normal": [r6(pn[0]), r6(pn[1]), r6(pn[2])]}], "trim_piece": {"sides": [side > 0.0]}, "name": name}}));
+                let cut = json!({"command": "solid.split_body", "params": {"body": body, "trim_planes": [{"origin": [r6(po[0]), r6(po[1]), r6(po[2])], "normal": [r6(pn[0]), r6(pn[1]), r6(pn[2])]}], "trim_piece": {"sides": [side > 0.0]}, "name": name}});
+                let a = if side > 0.0 { pn } else { [-pn[0], -pn[1], -pn[2]] };
+                split_then_round(&mut c, cut, po, a, &twins);
                 kept_half = Some(keep);
+                kept_side = Some((po, a));
+            }
+            // (other bodies taken away, never this one, which the finished design has)
+            "delete_bodies" if extra.is_empty() && op["value"]["retain"] == "delete_selected" && {
+                let own = kept_half.clone().or_else(|| ONE_OF.with(|o| o.borrow().as_ref().map(|x| x.1.clone())));
+                let gone: Vec<&str> = op["value"]["bodies"]["picks"]["value"].as_array().into_iter().flatten().filter_map(|p| p["resolved"][0]["value"].as_str()).collect();
+                own.is_some_and(|o| !gone.is_empty() && !gone.contains(&o.as_str()))
+            } => {}
+            // a pattern's features mirrored across a plane
+            "pattern" if op["value"]["layout"]["kind"] == "mirror" && op["value"]["seeds"]["kind"] == "features" => {
+                if bodies != 1 {
+                    return Err(format!("{name}: a mirror with {bodies} bodies"));
+                }
+                let seeds = seed_names(&d, &op["value"]).filter(|s| !s.is_empty()).ok_or(format!("{name}: a mirror of a feature not known"))?;
+                for s in &seeds {
+                    match c.iter().find(|x| x["params"]["name"] == s.as_str()) {
+                        None => return Err(format!("{name}: a mirror of {s}, which the replay didn't make")),
+                        Some(x) if x["params"]["operation"] == "new" => return Err(format!("{name}: a mirror of the body's first step")),
+                        Some(_) => {}
+                    }
+                }
+                let Some((po, pn)) = mirror_plane(&d, op) else { return Err(format!("{name}: its plane isn't known")) };
+                n += 1;
+                c.push(json!({"command": "solid.mirror", "params": {"features": seeds, "plane": {"origin": po, "normal": pn}, "name": name}}));
             }
             "pattern" if op["value"]["layout"]["kind"] == "mirror" && op["value"]["seeds"]["kind"] == "bodies" => {
                 // (a pattern half: the body mirrored as a second body, not joined to it)
@@ -1429,12 +1724,20 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
             stop = Some(e);
             break;
         }
+        // (after a split: a cut from its plane into the half not kept does nothing to this one)
+        if kept_side.is_some_and(|(o, a)| only_beyond(&c[before..], o, a)) {
+            c.truncate(before);
+            n = n0;
+        }
         if halted {
             break;
         }
     }
     // (a body made beside the first that no join took in: the replay ends where it was started)
     if let Some((at, n_at, step)) = extra_from.take().filter(|_| !extra.is_empty()) {
+        if let Some(why) = stop.as_deref().filter(|_| std::env::var_os("F3DCONVERT_DEBUG").is_some()) {
+            eprintln!("  replay with a second body from {step}, then: {why}");
+        }
         c.truncate(at);
         n = n_at;
         bodies = 1;
@@ -1453,6 +1756,348 @@ fn body_named(pick: &Value, made: &[String], extra: &[String], first: &str) -> O
     let rs = pick["resolved"].as_array().filter(|r| r.len() == 1 && r[0]["kind"] == "body")?;
     let k: usize = rs[0]["value"].as_str()?.rsplit_once('#')?.1.parse().ok()?;
     made.get(k.checked_sub(1)?).filter(|b| *b == first || extra.contains(b)).cloned()
+}
+
+/// The split `cut` put after the commands, or before the rounds just made when one goes round a
+/// loop across its plane: with a mould's draft reversed there, SolidCraft leaves slivers at the
+/// bend, and none when only the kept half (the side `a` points to from `o`) is rounded. An edge in
+/// the plane itself is rounded before the split, as the split makes another edge of it.
+fn split_then_round(c: &mut Vec<Value>, cut: Value, o: V3, a: V3, twins: &[[V3; 2]]) {
+    let off = |p: V3| (0..3).map(|k| (p[k] - o[k]) * a[k]).sum::<f64>();
+    let from = c.iter().rposition(|x| !matches!(x["command"].as_str(), Some("solid.fillet" | "solid.chamfer"))).map_or(0, |i| i + 1);
+    let at = |e: &Value| Some([e[0].as_f64()?, e[1].as_f64()?, e[2].as_f64()?]);
+    let near = |p: V3, q: V3| (0..3).all(|k| (p[k] - q[k]).abs() < 1e-4);
+    let edges = |x: &Value| -> Vec<V3> { x["params"]["edges"].as_array().into_iter().flatten().filter_map(at).collect() };
+    let crosses = |p: V3| twins.iter().any(|[u, v]| near(*u, p) && off(*u) * off(*v) < 0.0);
+    if !c[from..].iter().any(|x| edges(x).into_iter().any(crosses)) {
+        c.push(cut);
+        return;
+    }
+    let rounds = c.split_off(from);
+    let (mut first, mut after) = (Vec::new(), Vec::new());
+    let mut seen: Vec<(V3, String)> = Vec::new();
+    for x in rounds {
+        let (mut on, mut kept) = (Vec::new(), Vec::new());
+        for p in edges(&x) {
+            let p = if off(p) < -1e-3 { twins.iter().find(|[u, v]| near(*u, p) && off(*v) > 1e-3).map_or(p, |t| t[1]) } else { p };
+            // (the same edge named by two of a round's sets)
+            let size = x["params"]["radius"].to_string();
+            if off(p) < -1e-3 || seen.iter().any(|(q, r)| near(*q, p) && *r == size) {
+                continue;
+            }
+            seen.push((p, size));
+            if off(p) > 1e-3 { &mut kept } else { &mut on }.push(json!([r6(p[0]), r6(p[1]), r6(p[2])]));
+        }
+        for (set, to) in [(on, &mut first), (kept, &mut after)] {
+            if !set.is_empty() {
+                let mut y = x.clone();
+                y["params"]["edges"] = json!(set);
+                to.push(y);
+            }
+        }
+    }
+    c.extend(first);
+    c.push(cut);
+    c.extend(after);
+}
+
+/// Whether a step's commands are one sketched cut that starts at or beyond the plane through `o`
+/// and goes away from the side `a` points to.
+fn only_beyond(step: &[Value], o: V3, a: V3) -> bool {
+    let (Some(sk), Some(x)) = (step.first(), step.last()) else { return false };
+    let (pl, p) = (&sk["params"]["plane"], &x["params"]);
+    if sk["command"] != "sketch.create" || x["command"] != "solid.extrude" || p["operation"] != "cut" || !p["start_offset"].is_null() {
+        return false;
+    }
+    let sign = match p["direction"].as_str() {
+        Some("positive") => 1.0,
+        Some("negative") => -1.0,
+        _ => return false,
+    };
+    let get = |v: &Value| Some([v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?]);
+    let (Some(q), Some(x), Some(y)) = (get(&pl["origin"]), get(&pl["x_dir"]), get(&pl["y_dir"])) else { return false };
+    let nrm = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+    let dot = |u: V3, v: V3| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    dot([q[0] - o[0], q[1] - o[1], q[2] - o[2]], a) < 1e-6 && sign * dot(nrm, a) < -0.999
+}
+
+/// The one body the design shows, its others hidden (a pattern's other half): its id.
+fn one_shown(cadir: &Value) -> Option<String> {
+    let mut shown = cadir["geometry"]["bodies"].as_array()?.iter().filter(|b| b["visible"] != false && b["kind"] == "solid");
+    let one = shown.next()?["id"].as_str()?;
+    shown.next().is_none().then(|| one.to_string())
+}
+
+/// A point on each edge a step picks: the one cadmpeg gives, else the middle of the edge's own
+/// curve, kept in the design's history. An edge that may be any of several alike (a pattern's
+/// copies) counts only when every one of them is picked, each then taken once.
+fn edge_points(cadir: &Value, picks: &[Value]) -> (Vec<Option<V3>>, Vec<[V3; 2]>) {
+    let given: Vec<Option<V3>> = picks.iter().map(|sd| v3(&sd["witness"]["point"])).collect();
+    // (one that is only the middle of the straight line between the edge's ends: off a curved edge)
+    let chord = |sd: &Value| -> Option<[V3; 2]> {
+        let w = &sd["witness"];
+        let (p, a, b) = (v3(&w["point"])?, v3(&w["endpoints"][0])?, v3(&w["endpoints"][1])?);
+        let far = (0..3).any(|k| (a[k] - b[k]).abs() > 1e-3);
+        (far && (0..3).all(|k| (p[k] - 0.5 * (a[k] + b[k])).abs() < 1e-3)).then_some([a, b])
+    };
+    if given.iter().all(|g| g.is_some()) && !picks.iter().any(|sd| chord(sd).is_some()) {
+        return (given, Vec::new());
+    }
+    // (an earlier state's edges first: the finished part's may be cut shorter)
+    let mut edges: HashMap<&str, &Value> = HashMap::new();
+    let mut curves: HashMap<&str, &Value> = HashMap::new();
+    let old = cadir["design"]["evaluations"].as_array().into_iter().flatten().map(|e| &e["content"]["delta"]["records"]);
+    for r in old.chain(std::iter::once(&cadir["geometry"])) {
+        for (k, m) in [("edges", &mut edges), ("curves", &mut curves)] {
+            for x in r[k].as_array().into_iter().flatten() {
+                if let Some(id) = x["id"].as_str() {
+                    m.entry(id).or_insert(x);
+                }
+            }
+        }
+    }
+    let middle = |id: &str| -> Option<V3> {
+        let c = &edges.get(id)?["carrier"];
+        let r = c["param_range"].as_array()?;
+        curve_at(&curves.get(c["curve"].as_str()?)?["geometry"], 0.5 * (r.first()?.as_f64()? + r.get(1)?.as_f64()?))
+    };
+    let mut out = given;
+    let mut spans: Option<Vec<(V3, V3, V3)>> = None;
+    for (i, sd) in picks.iter().enumerate() {
+        let (Some([a, b]), Some(p)) = (chord(sd), out[i]) else { continue };
+        let spans = spans.get_or_insert_with(|| {
+            edges.values().filter_map(|e| {
+                let c = &e["carrier"];
+                let g = &curves.get(c["curve"].as_str()?)?["geometry"];
+                let r = c["param_range"].as_array()?;
+                let (t0, t1) = (r.first()?.as_f64()?, r.get(1)?.as_f64()?);
+                Some((curve_at(g, t0)?, curve_at(g, t1)?, curve_at(g, 0.5 * (t0 + t1))?))
+            }).collect()
+        });
+        let d = |u: V3, v: V3| (0..3).map(|k| (u[k] - v[k]).powi(2)).sum::<f64>();
+        let same = |s: &&(V3, V3, V3)| d(s.0, a).max(d(s.1, b)).min(d(s.0, b).max(d(s.1, a))) < 1e-6;
+        if let Some(s) = spans.iter().filter(same).min_by(|x, y| d(x.2, p).total_cmp(&d(y.2, p))) {
+            out[i] = Some(s.2);
+        }
+    }
+    let mut took: Vec<Option<&str>> = picks.iter().map(|sd| sd["resolved"][0]["value"].as_str()).collect();
+    for i in 0..picks.len() {
+        if out[i].is_some() {
+            continue;
+        }
+        if let Some([one]) = picks[i]["resolved"].as_array().map(|a| a.as_slice()) {
+            out[i] = one["value"].as_str().and_then(middle);
+            continue;
+        }
+        let alike = &picks[i]["resolution"]["candidates"];
+        let Some(all) = alike.as_array().filter(|a| !a.is_empty()) else { continue };
+        let same: Vec<usize> = (0..picks.len()).filter(|&j| picks[j]["resolution"]["candidates"] == *alike).collect();
+        if same.len() == all.len() {
+            let k = same.iter().position(|&j| j == i).unwrap_or(0);
+            took[i] = all[k]["value"].as_str();
+            out[i] = took[i].and_then(middle);
+        }
+    }
+    // (two halves of one smooth loop, as where a round spoke meets a rim: SolidCraft's round
+    // follows the loop from either, and picked twice it fails. Both given as the first's point)
+    let ends = |id: &str| -> Option<[(&str, V3, V3); 2]> {
+        let e = edges.get(id)?;
+        let c = &e["carrier"];
+        let g = &curves.get(c["curve"].as_str()?)?["geometry"];
+        let r = c["param_range"].as_array()?;
+        let (a, b) = (r.first()?.as_f64()?, r.get(1)?.as_f64()?);
+        let h = (b - a) * 1e-3;
+        let way = |p: V3, q: V3| {
+            let v = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
+            [v[0] / l, v[1] / l, v[2] / l]
+        };
+        let (p, q) = (curve_at(g, a)?, curve_at(g, b)?);
+        Some([(e["ends"]["start"].as_str()?, p, way(p, curve_at(g, a + h)?)), (e["ends"]["end"].as_str()?, q, way(q, curve_at(g, b - h)?))])
+    };
+    // (several it could be, and one of them alone goes on from the other edges picked)
+    let corners: Vec<V3> = picks.iter().flat_map(|sd| [v3(&sd["witness"]["endpoints"][0]), v3(&sd["witness"]["endpoints"][1])]).flatten().collect();
+    for i in 0..picks.len() {
+        if out[i].is_some() {
+            continue;
+        }
+        let near = |v: V3| corners.iter().any(|c| (0..3).all(|k| (c[k] - v[k]).abs() < 1e-3));
+        let on: Vec<&str> = picks[i]["resolution"]["candidates"].as_array().into_iter().flatten().filter_map(|x| x["value"].as_str()).filter(|id| !took.contains(&Some(*id)) && ends(id).is_some_and(|e| near(e[0].1) || near(e[1].1))).collect();
+        if let [one] = on[..] {
+            took[i] = Some(one);
+            out[i] = middle(one);
+        }
+    }
+    // (a mould's corner, bent a few degrees where its draft turns at the parting plane, picked as
+    // two halves: cadmpeg can take the parting line's own edge, which starts at the bend, for the
+    // second half. The half that goes on from the first instead, when nothing picked it)
+    let gap = |p: V3, q: V3| (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f64>().sqrt();
+    let turn = |p: V3, q: V3| (0..3).map(|k| p[k] * q[k]).sum::<f64>();
+    let mine: Vec<Option<[(&str, V3, V3); 2]>> = took.iter().map(|t| t.and_then(ends)).collect();
+    let mut all: Option<Vec<(&str, [(&str, V3, V3); 2])>> = None;
+    for i in 0..picks.len() {
+        let Some(me) = mine[i] else { continue };
+        let mut on: Option<&str> = None;
+        // (where the edge ended when it was picked: history can hold it longer, to the next corner)
+        let w = &picks[i]["witness"]["endpoints"];
+        let own: Vec<V3> = [&w[0], &w[1]].into_iter().filter_map(v3).collect();
+        for b in (0..picks.len()).filter(|&j| j != i).filter_map(|j| mine[j]) {
+            for v in b.iter().filter(|v| own.is_empty() || own.iter().any(|p| gap(*p, v.1) < 1e-3)).filter(|v| me.iter().any(|m| gap(m.1, v.1) < 1e-3 && turn(m.2, v.2).abs() < 0.5)) {
+                let all = all.get_or_insert_with(|| edges.keys().filter_map(|id| Some((*id, ends(id)?))).collect());
+                let bend = |e: &[(&str, V3, V3); 2]| e.iter().filter(|x| gap(x.1, v.1) < 1e-3).map(|x| turn(x.2, v.2)).fold(1.0, f64::min);
+                on = on.or_else(|| {
+                    all.iter()
+                        .filter(|(_, e)| (-0.9999..-0.985).contains(&bend(e)))
+                        // (the same edge can be in the history under two names)
+                        .filter(|(id, _)| middle(id).is_some_and(|m| !out.iter().flatten().any(|o| gap(*o, m) < 1e-3)))
+                        .min_by(|x, y| bend(&x.1).total_cmp(&bend(&y.1)).then(x.0.cmp(y.0)))
+                        .map(|x| x.0)
+                });
+            }
+        }
+        if let Some((id, p)) = on.and_then(|id| Some((id, middle(id)?))) {
+            took[i] = Some(id);
+            out[i] = Some(p);
+        }
+    }
+    let mut twins = Vec::new();
+    for i in 1..picks.len() {
+        let Some(me) = took[i].and_then(ends).filter(|e| e[0].0 != e[1].0) else { continue };
+        let twin = (0..i).find(|&j| {
+            took[j].and_then(ends).is_some_and(|o| {
+                me.iter().all(|m| {
+                    o.iter().any(|x| {
+                        let gap = (0..3).map(|k| (m.1[k] - x.1[k]).powi(2)).sum::<f64>().sqrt();
+                        // (the two leave their shared end opposite ways, as good as: a mould's
+                        // draft either side of its parting plane bends them a few degrees)
+                        let along: f64 = (0..3).map(|k| m.2[k] * x.2[k]).sum();
+                        gap < 1e-3 && along < -0.985
+                    })
+                })
+            })
+        });
+        if let Some(j) = twin {
+            if let (Some(a), Some(b)) = (out[j], out[i]) {
+                twins.push([a, b]);
+            }
+            out[i] = out[j];
+        }
+    }
+    (out, twins)
+}
+
+/// The point at `t` on a curve as cadmpeg gives it: a line, a circle or a spline.
+fn curve_at(g: &Value, t: f64) -> Option<V3> {
+    let g = if g["kind"] == "solved" { &g["value"] } else { g };
+    match g["kind"].as_str()? {
+        "line" => {
+            let (o, d) = (v3(&g["origin"])?, v3(&g["direction"])?);
+            Some([o[0] + t * d[0], o[1] + t * d[1], o[2] + t * d[2]])
+        }
+        "circle" => {
+            let (o, a, x, r) = (v3(&g["center"])?, v3(&g["axis"])?, v3(&g["ref_direction"])?, g["radius"].as_f64()?);
+            let y = [a[1] * x[2] - a[2] * x[1], a[2] * x[0] - a[0] * x[2], a[0] * x[1] - a[1] * x[0]];
+            let (s, c) = t.sin_cos();
+            Some([0, 1, 2].map(|i| o[i] + r * (c * x[i] + s * y[i])))
+        }
+        "nurbs" => {
+            let p = g["degree"].as_u64()? as usize;
+            let u: Vec<f64> = g["knots"].as_array()?.iter().filter_map(|k| k.as_f64()).collect();
+            // (a rational one, whose poles come with weights, isn't read)
+            if g["poles"]["kind"] != "polynomial" {
+                return None;
+            }
+            let q: Vec<V3> = g["poles"]["points"].as_array()?.iter().filter_map(v3).collect();
+            if q.len() <= p || u.len() != q.len() + p + 1 {
+                return None;
+            }
+            let k = (p..q.len()).rev().find(|&k| u[k] <= t && u[k] < u[k + 1])?;
+            let mut w: Vec<V3> = q[k - p..=k].to_vec();
+            for r in 1..=p {
+                for j in (r..=p).rev() {
+                    let (lo, hi) = (u[j + k - p], u[j + 1 + k - r]);
+                    let f = if hi > lo { (t - lo) / (hi - lo) } else { 0.0 };
+                    w[j] = [0, 1, 2].map(|i| (1.0 - f) * w[j - 1][i] + f * w[j][i]);
+                }
+            }
+            Some(w[p])
+        }
+        _ => None,
+    }
+}
+
+/// The bodies `tools` used up by a step, now part of `stays`: a later step may name any of them.
+fn joined(tools: &[String], stays: &str, made: &mut [String], extra: &mut Vec<String>, bodies: &mut usize) {
+    *bodies -= tools.len();
+    extra.retain(|b| !tools.contains(b));
+    for m in made.iter_mut().filter(|m| tools.contains(m)) {
+        *m = stays.to_string();
+    }
+}
+
+/// The bodies a cut or join works on, while several are apart: those a join takes into the one
+/// it is on, and that one (a cut: each it is on). None when that isn't known.
+fn acts_on(sel: &Value, op: &str, bodies: usize, made: &[String], extra: &[String], first: &str) -> Option<(Vec<String>, Vec<String>)> {
+    if bodies == 1 {
+        return Some((Vec::new(), vec![first.to_string()]));
+    }
+    let picks = sel["picks"]["value"].as_array()?;
+    let mut live: Vec<String> = Vec::new();
+    for b in picks.iter().filter_map(|p| body_named(p, made, extra, first)) {
+        if !live.contains(&b) {
+            live.push(b);
+        }
+    }
+    if op == "join" {
+        // (all there are; one step may have started several, so more may be named than were made)
+        let mut nos = body_nos(sel);
+        nos.sort();
+        let every = nos.len() > bodies && nos.iter().enumerate().all(|(i, n)| *n == i + 1);
+        if picks.len() == bodies || live.len() == bodies || every {
+            return Some((extra.to_vec(), vec![first.to_string()]));
+        }
+        if live.len() == picks.len() && !live.is_empty() {
+            let stays = live.iter().find(|b| *b == first).unwrap_or(&live[0]).clone();
+            live.retain(|b| *b != stays);
+            return Some((live, vec![stays]));
+        }
+        return None;
+    }
+    // (a cut on bodies that can't be told: on each there is, which the check catches if wrong)
+    if op == "cut" && live.is_empty() {
+        live = std::iter::once(first.to_string()).chain(extra.iter().cloned()).collect();
+    }
+    let one = live.len() == 1 && picks.len() == 1;
+    (one || op == "cut" && !live.is_empty()).then_some((Vec::new(), live))
+}
+
+/// The last command, on the one body there is; while several are apart, its points tell which.
+fn on_the_one(c: &mut [Value], bodies: usize, body: &str) {
+    if let Some(x) = c.last_mut().filter(|_| bodies == 1) {
+        x["params"]["body"] = json!(body);
+    }
+}
+
+/// With a second body beside it, a body started from several regions is kept as one by its name,
+/// pieces apart or not: SolidCraft would number them, as the bodies beside it are.
+fn whole_starts(c: &mut [Value]) {
+    for x in c.iter_mut().filter(|x| x["command"] == "solid.extrude" && x["params"]["operation"] == "new") {
+        if x["params"]["profiles"].as_array().is_some_and(|a| a.len() > 1) {
+            x["params"]["touching"] = json!("one_body");
+        }
+    }
+}
+
+/// The commands with a region SolidCraft can't find by its curves (its own error, naming the
+/// step) left to the sketch, which holds only its regions' curves. None for any other error.
+pub fn whole_sketch(cmds: &[Value], err: &str) -> Option<Vec<Value>> {
+    if !err.contains("is bounded by exactly the curves") {
+        return None;
+    }
+    let k: usize = err.split("error: step ").nth(1)?.split(' ').next()?.parse().ok()?;
+    let mut out = cmds.to_vec();
+    out.get_mut(k.checked_sub(1)?)?["params"].as_object_mut()?.remove("profiles")?;
+    Some(out)
 }
 
 /// The one body a step's selection names (`body_named`).
@@ -1644,7 +2289,7 @@ pub fn final_mirror(cadir: &Value) -> Option<([f64; 3], [f64; 3])> {
         }
         let op = &f["definition"]["operation"];
         match op["kind"].as_str().unwrap_or("") {
-            "sketch" | "datum" | "place" => {}
+            "sketch" | "datum" | "place" | "joint" | "rigid_group" => {}
             "native" if ["f3d:NewComponent", "f3d:Position", "f3d:Ground", "f3d:A917FE80-93D6-45AD-B741-93BB1ACA5E61", "f3d:Canvas"].contains(&op["value"]["kind"].as_str().unwrap_or("")) => {}
             _ => last = Some(op),
         }
@@ -1734,7 +2379,8 @@ fn mirror_plane(d: &Design, op: &Value) -> Option<([f64; 3], [f64; 3])> {
             return Some((v3(&r["origin"])?, v3(&r["normal"])?));
         }
     }
-    None
+    let r = &op["value"]["layout"]["value"]["plane"]["resolved"];
+    Some((v3(&r["origin"])?, v3(&r["normal"])?))
 }
 
 /// A modelled thread the replay made cosmetic (SolidCraft's grooves aren't Fusion's), for the
@@ -1996,6 +2642,131 @@ thread_local! {
     static DRAWN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// A loft section's picks with regions that lie side by side as the one region they make: the
+/// pieces of curve between two of them dropped. Any other picks as they are.
+fn one_outline(form: &Value) -> Value {
+    let whole = form["value"].clone();
+    let whole = if whole.is_null() { form.clone() } else { whole };
+    let Some(picks) = whole["picks"]["value"].as_array().filter(|a| a.len() > 1) else { return whole };
+    if picks.iter().any(|k| k["target"]["kind"] != "sketch_region" || k["target"]["value"]["sketch"] != picks[0]["target"]["value"]["sketch"]) {
+        return whole;
+    }
+    let key = |p: &Value| (p["entity"].as_str().unwrap_or("").to_string(), p["fragment"]["index"].as_u64());
+    let regs = || picks.iter().map(|k| &k["target"]["value"]["region"]);
+    let every: Vec<_> = regs().flat_map(|r| r["outer"].as_array().into_iter().flatten().chain(r["holes"].as_array().into_iter().flatten().flat_map(|h| h.as_array().into_iter().flatten()))).map(key).collect();
+    let once = |p: &&Value| every.iter().filter(|k| **k == key(p)).count() == 1;
+    let outer: Vec<Value> = regs().flat_map(|r| r["outer"].as_array().into_iter().flatten()).filter(once).cloned().collect();
+    let holes: Vec<Value> = regs().flat_map(|r| r["holes"].as_array().into_iter().flatten()).filter_map(|h| Some(h.as_array()?.iter().filter(once).cloned().collect::<Vec<_>>())).filter(|h| !h.is_empty()).map(|h| json!(h)).collect();
+    if outer.is_empty() {
+        return whole;
+    }
+    let mut out = whole.clone();
+    let mut first = picks[0].clone();
+    first["target"]["value"]["region"]["outer"] = json!(outer);
+    first["target"]["value"]["region"]["holes"] = json!(holes);
+    out["picks"]["value"] = json!([first]);
+    out
+}
+
+/// The straight curves of a sketch just drawn cut to the pieces its one region takes: the rest of
+/// them would split the region.
+fn trim_lines(c: &mut [Value], v: &Value, ids: &HashMap<String, String>) {
+    let reg = &v["profile"]["picks"]["value"][0]["target"]["value"]["region"];
+    let mut ends: HashMap<&str, Vec<P2>> = HashMap::new();
+    for p in reg["outer"].as_array().into_iter().flatten().chain(reg["holes"].as_array().into_iter().flatten().flat_map(|h| h.as_array().into_iter().flatten())) {
+        let (Some(id), Some(a), Some(b)) = (p["entity"].as_str(), uv(&p["fragment"]["ends"][0]), uv(&p["fragment"]["ends"][1])) else { continue };
+        ends.entry(id).or_default().extend([a, b]);
+    }
+    let from = c.iter().rposition(|x| x["command"] == "sketch.create").unwrap_or(0);
+    for (id, at) in ends {
+        let Some(k) = ids.get(id).and_then(|l| l.strip_prefix('l')).and_then(|k| k.parse::<usize>().ok()) else { continue };
+        let Some(line) = c[from..].iter_mut().filter(|x| x["command"] == "sketch.line").nth(k - 1) else { continue };
+        let q = |i: usize| -> Option<P2> { Some([line["params"]["points"][i][0].as_f64()?, line["params"]["points"][i][1].as_f64()?]) };
+        let (Some(a), Some(b)) = (q(0), q(1)) else { continue };
+        let along = |p: &P2| (p[0] - a[0]) * (b[0] - a[0]) + (p[1] - a[1]) * (b[1] - a[1]);
+        let (Some(lo), Some(hi)) = (at.iter().min_by(|x, y| along(x).total_cmp(&along(y))), at.iter().max_by(|x, y| along(x).total_cmp(&along(y)))) else { continue };
+        line["params"]["points"] = json!([lo.map(r9), hi.map(r9)]);
+    }
+}
+
+/// A point on the flat face a loft section picks.
+fn loft_face(cadir: &Value, form: &Value) -> Option<V3> {
+    let picks = if form["value"].is_null() { &form["picks"]["value"] } else { &form["value"]["picks"]["value"] };
+    let [pk] = picks.as_array()?.as_slice() else { return None };
+    picked_face(cadir, pk)
+}
+
+/// A point well inside a flat face a step picks, from the face's outline in the design's history
+/// (the finished part may no longer have the face).
+fn picked_face(cadir: &Value, pk: &Value) -> Option<V3> {
+    if pk["target"]["kind"] != "native" || !pk["target"]["value"]["within"].is_null() {
+        return None;
+    }
+    inside_face(cadir, pk, pk["resolved"][0]["value"].as_str().filter(|_| pk["resolved"][0]["kind"] == "face")?)
+}
+
+fn inside_face(cadir: &Value, pk: &Value, fid: &str) -> Option<V3> {
+    let srf = &pk["witness"]["surface"];
+    let old = cadir["design"]["evaluations"].as_array().into_iter().flatten().map(|e| &e["content"]["delta"]["records"]);
+    let states: Vec<&Value> = old.chain(std::iter::once(&cadir["geometry"])).collect();
+    let get = |k: &str, id: &str| states.iter().find_map(|r| r[k].as_array()?.iter().find(|x| x["id"] == id));
+    let face = get("faces", fid)?;
+    let (o, n) = match (v3(&srf["origin"]), v3(&srf["normal"])) {
+        (Some(o), Some(n)) if srf["kind"] == "plane" => (o, n),
+        _ => {
+            let g = &get("surfaces", face["surface"].as_str()?)?["geometry"]["value"];
+            (v3(&g["origin"]).filter(|_| g["kind"] == "plane")?, v3(&g["normal"])?)
+        }
+    };
+    let k = (0..3).min_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs()))?;
+    let mut x = [0.0; 3];
+    x[k] = 1.0;
+    let h = dot(x, n);
+    let x: V3 = std::array::from_fn(|i| x[i] - h * n[i]);
+    let l = dot(x, x).sqrt();
+    let x = x.map(|t| t / l);
+    let y = [n[1] * x[2] - n[2] * x[1], n[2] * x[0] - n[0] * x[2], n[0] * x[1] - n[1] * x[0]];
+    let mut segs: Vec<(P2, P2)> = Vec::new();
+    for lid in face["loops"]["loops"].as_array()? {
+        for ce in get("loops", lid.as_str()?)?["boundary"]["coedges"].as_array()? {
+            let car = &get("edges", get("coedges", ce.as_str()?)?["edge"].as_str()?)?["carrier"];
+            let g = &get("curves", car["curve"].as_str()?)?["geometry"];
+            let r = car["param_range"].as_array()?;
+            let (a, b) = (r.first()?.as_f64()?, r.get(1)?.as_f64()?);
+            let at = |i: usize| -> Option<P2> {
+                let q = curve_at(g, a + (b - a) * i as f64 / 48.0)?;
+                let q: V3 = std::array::from_fn(|j| q[j] - o[j]);
+                Some([dot(q, x), dot(q, y)])
+            };
+            for i in 0..48 {
+                segs.push((at(i)?, at(i + 1)?));
+            }
+        }
+    }
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for q in segs.iter().flat_map(|s| [s.0, s.1]) {
+        for i in 0..2 {
+            lo[i] = lo[i].min(q[i]);
+            hi[i] = hi[i].max(q[i]);
+        }
+    }
+    let clear = |p: P2| -> f64 {
+        let (mut odd, mut near) = (false, f64::MAX);
+        for (a, b) in &segs {
+            if (a[1] > p[1]) != (b[1] > p[1]) && a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) > p[0] {
+                odd = !odd;
+            }
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let l2 = dx * dx + dy * dy;
+            let t = if l2 < 1e-30 { 0.0 } else { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) };
+            near = near.min((p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy));
+        }
+        if odd { near } else { -1.0 }
+    };
+    let best = (0..41 * 41).map(|i| [lo[0] + (hi[0] - lo[0]) * ((i % 41) as f64 + 0.5) / 41.0, lo[1] + (hi[1] - lo[1]) * ((i / 41) as f64 + 0.5) / 41.0]).max_by(|a, b| clear(*a).total_cmp(&clear(*b)))?;
+    (clear(best) > 1e-4).then(|| std::array::from_fn(|i| o[i] + best[0] * x[i] + best[1] * y[i]))
+}
+
 /// A feature's profiles: their sketch and the curves to draw (each region's outer loop and holes,
 /// a ring and the region filling its hole as one).
 #[allow(clippy::type_complexity)]
@@ -2189,7 +2960,7 @@ fn split_plane(d: &Design, tools: &Value) -> Option<(V3, V3)> {
 /// The finished body that a split across a plane cut `solid` from (or `solid` itself, when it is
 /// the piece that kept the body's name): what the steps before the split work on. Empty when the
 /// file doesn't say which, but there is only one.
-fn split_from<'a>(d: &Design<'a>, solid: &str) -> Option<&'a str> {
+fn split_from<'a>(d: &Design<'a>, k: usize, solid: &str) -> Option<&'a str> {
     let live: Vec<&Value> = d.order.iter().filter_map(|id| d.feats.get(*id).copied()).filter(|f| f["suppressed"]["value"] != true).collect();
     let mut splits = live.iter().enumerate().filter(|(_, f)| f["definition"]["operation"]["kind"] == "split");
     let (at, f) = splits.next()?;
@@ -2198,7 +2969,13 @@ fn split_from<'a>(d: &Design<'a>, solid: &str) -> Option<&'a str> {
         return None;
     }
     let starts = live[..at].iter().filter(|f| f["definition"]["operation"]["value"]["output"]["boolean"]["kind"] == "new_body").count();
-    let Some(from) = step_bodies(d, &m["targets"]).filter(|b| b.len() == 1).map(|b| b[0]) else {
+    // (several split at once: the one this body was started as)
+    let at_once = step_bodies(d, &m["targets"]);
+    let of = |b: &Vec<&'a str>| if b.len() == 1 { Some(b[0]) } else { b.iter().find(|x| **x == solid || body_no(x) == Some(k + 1)).copied() };
+    if at_once.as_ref().is_some_and(|b| b.len() > 1 && of(b).is_none()) {
+        return None;
+    }
+    let Some(from) = at_once.as_ref().and_then(of) else {
         return (starts == 1).then_some("");
     };
     let before = |b: &str| live[..at].iter().any(|f| step_bodies(d, &f["definition"]["operation"]["value"]).is_some_and(|x| x.contains(&b)));

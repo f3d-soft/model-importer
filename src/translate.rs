@@ -956,6 +956,32 @@ impl Translator {
                 }
                 self.push(f, &p["name"]);
             }
+            "solid.loft" => {
+                let mut sections = Vec::new();
+                for sec in p["sections"].as_array().filter(|a| a.len() > 1).ok_or_else(bad)? {
+                    // (a body's face as a section is a linked sketch in the file: not written yet)
+                    if !sec["face"].is_null() {
+                        return Err(bad());
+                    }
+                    let (sid, _) = self.sketch_ref(&sec["sketch"])?;
+                    sections.push(json!({"sketch": sid, "profiles": named_profiles(&sec["profiles"]).unwrap_or_else(|| json!({"type": "all"}))}));
+                }
+                f.insert("type".into(), json!("loft"));
+                f.insert("sections".into(), json!(sections));
+                f.insert("measured_spacing".into(), json!(true));
+                f.insert("operation".into(), json!(operation(&p["operation"])));
+                if operation(&p["operation"]) == "new_body" {
+                    Self::new_body_names(&mut f, p);
+                } else {
+                    if !p["targets"].is_null() {
+                        f.insert("targets".into(), names(&p["targets"]));
+                    }
+                    if p["touching"].is_string() {
+                        f.insert("touching".into(), p["touching"].clone());
+                    }
+                }
+                self.push(f, &p["name"]);
+            }
             "solid.shell" => {
                 f.insert("type".into(), json!("shell"));
                 f.insert("body".into(), p["body"].clone());
@@ -1103,7 +1129,13 @@ impl Translator {
                 let plane = sketch_plane(pl)?;
                 f.insert("type".into(), json!("mirror"));
                 f.insert("bodies".into(), names(&p["bodies"]));
-                f.insert("features".into(), json!([]));
+                let feats: Vec<u64> = p["features"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|n| n.as_str().and_then(|n| self.by_name.get(n).copied()).ok_or_else(|| format!("a mirror of a feature not made before it: {n}")))
+                    .collect::<Result<_, _>>()?;
+                f.insert("features".into(), json!(feats));
                 f.insert("plane".into(), plane);
                 Self::new_body_names(&mut f, p);
                 self.push(f, &p["name"]);
