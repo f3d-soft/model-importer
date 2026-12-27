@@ -12,7 +12,8 @@ instead of a plain imported solid.
 1. Reads the file with [cadmpeg](https://github.com/cadmpeg/cadmpeg) and opens it as an Import, as
    SolidCraft opens a STEP file. Bodies take the name Fusion shows for the design (or the file's
    name, for a design Fusion never saved under a name of its own).
-2. For a one-body Fusion design, replays **Fusion's own timeline**: its sketches on their planes,
+2. For a one-body Fusion design, replays **Fusion's own timeline**: its sketches on their planes
+   (and 3D sketches drawn on a plane),
    extrudes (one way or symmetric, drafted, or starting off the sketch plane), revolves, fillets,
    chamfers, shells, offset faces, mirrors, circular patterns, combines, sweeps along a sketched path, lofts between sketch outlines, threads and text, in Fusion's
    order and under Fusion's names. A design whose timeline

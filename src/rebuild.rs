@@ -518,7 +518,11 @@ pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dy
         // part's geometry, which a thread's step is placed on)
         doc.design_json().ok().map(|mut d| {
             if d["native"]["f3d"]["sketch_texts"].is_null() {
-                d["native"]["f3d"]["sketch_texts"] = doc.native_json()["native"]["f3d"]["sketch_texts"].clone();
+                // (and where Fusion placed each sketch: a flat one can come called spatial)
+                let own = doc.native_json();
+                for k in ["sketch_texts", "design_sketch_placements"] {
+                    d["native"]["f3d"][k] = own["native"]["f3d"][k].clone();
+                }
             }
             if let Some(g) = doc.geometry_json().ok().and_then(|g| serde_json::from_str::<Value>(&g).ok()) {
                 d["geometry"] = g["geometry"].clone();
