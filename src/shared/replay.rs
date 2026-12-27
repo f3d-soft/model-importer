@@ -1049,7 +1049,12 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
             continue;
         }
         let op = &f["definition"]["operation"];
-        let name = f["name"].as_str().unwrap_or("Feature").to_string();
+        let mut name = f["name"].as_str().unwrap_or("Feature").to_string();
+        // (Fusion lets two steps have one name; SolidCraft doesn't)
+        let taken = |s: &str| c.iter().any(|x| x["params"]["name"].as_str().is_some_and(|m| m == s || m.strip_suffix(" profile") == Some(s)));
+        if taken(&name) {
+            name = (2..).map(|k| format!("{name} ({k})")).find(|s| !taken(s)).unwrap_or(name);
+        }
         let (before, b0, n0, e0, m0) = (c.len(), bodies, n, extra.clone(), made.clone());
         // (after a split: a step on the other half is left out)
         if let Some(keep) = kept_half.as_deref() {
@@ -1305,7 +1310,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 if operation == "new" {
                     if bodies >= 1 {
                         // (another body beside the first, while a later join takes it in)
-                        if ONE_OF.with(|o| o.borrow().is_some()) && fam.is_empty() || HALF_ONLY.with(|h| h.get()) || extra.len() >= 8 {
+                        if ONE_OF.with(|o| o.borrow().is_some()) && fam.is_empty() || HALF_ONLY.with(|h| h.get()) || extra.len() >= 8 && !c.iter().any(|x| x["command"] == "solid.pattern.rectangular") {
                             return Err(format!("{name}: a second body"));
                         }
                         new_name = format!("{body} ({})", bodies + 1);
@@ -1492,7 +1497,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 if operation == "new" {
                     if bodies >= 1 {
                         // (another body beside the first, while a later join takes it in)
-                        if ONE_OF.with(|o| o.borrow().is_some()) && fam.is_empty() || HALF_ONLY.with(|h| h.get()) || extra.len() >= 8 {
+                        if ONE_OF.with(|o| o.borrow().is_some()) && fam.is_empty() || HALF_ONLY.with(|h| h.get()) || extra.len() >= 8 && !c.iter().any(|x| x["command"] == "solid.pattern.rectangular") {
                             return Err(format!("{name}: a second body"));
                         }
                         new_name = format!("{body} ({})", bodies + 1);
@@ -1678,7 +1683,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 if operation == "new" {
                     if bodies >= 1 {
                         // (another body beside the first, while a later join takes it in)
-                        if ONE_OF.with(|o| o.borrow().is_some()) && fam.is_empty() || HALF_ONLY.with(|h| h.get()) || extra.len() >= 8 {
+                        if ONE_OF.with(|o| o.borrow().is_some()) && fam.is_empty() || HALF_ONLY.with(|h| h.get()) || extra.len() >= 8 && !c.iter().any(|x| x["command"] == "solid.pattern.rectangular") {
                             return Err(format!("{name}: a second body"));
                         }
                         new_name = format!("{body} ({})", bodies + 1);
@@ -1783,7 +1788,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 if operation == "new" {
                     if bodies >= 1 {
                         // (another body beside the first, while a later join takes it in)
-                        if ONE_OF.with(|o| o.borrow().is_some()) && fam.is_empty() || HALF_ONLY.with(|h| h.get()) || extra.len() >= 8 {
+                        if ONE_OF.with(|o| o.borrow().is_some()) && fam.is_empty() || HALF_ONLY.with(|h| h.get()) || extra.len() >= 8 && !c.iter().any(|x| x["command"] == "solid.pattern.rectangular") {
                             return Err(format!("{name}: a second body"));
                         }
                         new_name = format!("{body} ({})", bodies + 1);
@@ -1841,8 +1846,26 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 let picks = v["tools"]["picks"]["value"].as_array().ok_or(format!("{name}: its tools aren't known"))?;
                 let mut all = vec![target.clone()];
                 for pk in picks {
-                    let t = body_named(pk, &made, &extra, body).filter(|t| !all.contains(t)).ok_or(format!("{name}: a tool that isn't known"))?;
-                    all.push(t);
+                    let t = body_named(pk, &made, &extra, body).filter(|t| *t != target).ok_or(format!("{name}: a tool that isn't known"))?;
+                    // (Fusion may list one tool twice)
+                    if !all.contains(&t) {
+                        all.push(t);
+                    }
+                }
+                // (the first body used up as a tool of the one that goes on, which takes its name)
+                let mut target = target;
+                if k == "cut" && target != body && all.len() == bodies && all.iter().any(|b| b == body) {
+                    c.iter_mut().for_each(|x| swap_names(&mut x["params"], &target, body));
+                    let swap = |b: &mut String| {
+                        if *b == target {
+                            *b = body.to_string();
+                        } else if b == body {
+                            *b = target.clone();
+                        }
+                    };
+                    all.iter_mut().for_each(swap);
+                    made.iter_mut().for_each(swap);
+                    target = body.to_string();
                 }
                 // (the first body goes on when it is one of a join's; else the target does)
                 let stays = if k == "join" && all.iter().any(|b| b == body) { body.to_string() } else { target.clone() };
@@ -2135,10 +2158,12 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                         let r = amount(&d, &size["value"]).ok_or(format!("{name}: its radius isn't known"))?;
                         json!({"edges": edges, "radius": r6(r.abs()), "tangent_chain": true, "name": name})
                     } else {
-                        if size["kind"] != "distance" {
+                        // (a distance and 45 degrees is the same distance on both sides)
+                        let even = size["kind"] == "distance_angle" && amount(&d, &size["value"]["angle"]).is_some_and(|a| (a - std::f64::consts::FRAC_PI_4).abs() < 1e-6);
+                        if size["kind"] != "distance" && !even {
                             return Err(format!("{name}: a chamfer of {}", size["kind"]));
                         }
-                        let a = amount(&d, &size["value"]).ok_or(format!("{name}: its distance isn't known"))?;
+                        let a = amount(&d, if even { &size["value"]["distance"] } else { &size["value"] }).ok_or(format!("{name}: its distance isn't known"))?;
                         json!({"edges": edges, "distance": r6(a.abs()), "tangent_chain": true, "name": name})
                     };
                     c.push(json!({"command": if fillet { "solid.fillet" } else { "solid.chamfer" }, "params": p}));
@@ -2151,17 +2176,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 if bodies != 1 {
                     return Err(format!("{name}: a pattern with {bodies} bodies"));
                 }
-                let mut seeds: Vec<String> = Vec::new();
-                for pk in v["seeds"]["features"]["picks"]["value"].as_array().into_iter().flatten() {
-                    let fname = pk["target"]["value"].as_str().and_then(|id| d.feats.get(id)).and_then(|f| f["name"].as_str()).ok_or(format!("{name}: a pattern of a feature not known"))?;
-                    if !c.iter().any(|x| x["params"]["name"] == fname) {
-                        return Err(format!("{name}: a pattern of {fname}, which the replay didn't make"));
-                    }
-                    seeds.push(fname.to_string());
-                }
-                if seeds.is_empty() {
-                    return Err(format!("{name}: a pattern of no features"));
-                }
+                let seeds = seed_features(&d, &c, v, &name)?;
                 let l = &v["layout"]["value"];
                 let ax = &l["axis"]["resolved"];
                 let (Some(ao), Some(ad)) = (v3(&ax["origin"]), v3(&ax["direction"])) else { return Err(format!("{name}: its axis isn't known")) };
@@ -2207,6 +2222,138 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 own.is_some_and(|o| !gone.is_empty() && !gone.contains(&o.as_str()))
             } => {}
             // a pattern's features mirrored across a plane
+            // copies in a row, or rows of them: of features, or of one body as bodies beside it
+            "pattern" if op["value"]["layout"]["kind"] == "linear" && matches!(op["value"]["seeds"]["kind"].as_str(), Some("features" | "bodies")) => {
+                let v = &op["value"];
+                if v["instances"]["value"].as_array().is_some_and(|a| !a.is_empty()) {
+                    return Err(format!("{name}: a pattern with copies left out"));
+                }
+                let mut p = json!({"name": name});
+                let mut copies = 1usize;
+                let mut k = 0;
+                for row in ["first", "second"].map(|w| &v["layout"]["value"][w]).into_iter().filter(|r| !r.is_null()) {
+                    let sp = &row["run"]["spacing"];
+                    if !(row["run"]["sides"].is_null() || row["run"]["sides"]["kind"] == "one") || row["run"]["increments"].as_array().is_some_and(|a| !a.is_empty()) {
+                        return Err(format!("{name}: a pattern both ways, or with uneven steps"));
+                    }
+                    let count = amount(&d, &sp["value"]["count"]).ok_or(format!("{name}: its count isn't known"))?.round();
+                    if count < 2.0 {
+                        continue;
+                    }
+                    let step = match sp["kind"].as_str() {
+                        Some("pitch") => amount(&d, &sp["value"]["pitch"]),
+                        Some("span") => amount(&d, &sp["value"]["span"]).map(|s| s / (count - 1.0)),
+                        _ => None,
+                    }
+                    .filter(|s| s.abs() > 1e-6)
+                    .ok_or(format!("{name}: its spacing isn't known"))?;
+                    let dir = v3(&row["direction"]["resolved"]).ok_or(format!("{name}: its direction isn't known"))?;
+                    k += 1;
+                    copies *= count as usize;
+                    p[format!("dir{k}")] = json!(dir.map(|x| r6(x * step.signum())));
+                    p[format!("count{k}")] = json!(count as i64);
+                    p[format!("spacing{k}")] = json!(r6(step.abs()));
+                }
+                if copies > 400 {
+                    return Err(format!("{name}: a pattern of {copies} copies"));
+                }
+                if copies > 1 {
+                    if v["seeds"]["kind"] == "features" {
+                        if bodies != 1 {
+                            return Err(format!("{name}: a pattern with {bodies} bodies"));
+                        }
+                        p["features"] = json!(seed_features(&d, &c, v, &name)?);
+                    } else {
+                        if ONE_OF.with(|o| o.borrow().is_some()) && fam.is_empty() || HALF_ONLY.with(|h| h.get()) {
+                            return Err(format!("{name}: a pattern of bodies"));
+                        }
+                        let seed = live_body(&v["seeds"]["bodies"], &made, &extra, body).ok_or(format!("{name}: the body it copies isn't known"))?;
+                        let names: Vec<String> = (1..copies).map(|i| format!("{body} ({})", bodies + i)).collect();
+                        if names.iter().any(|m| made.contains(m)) {
+                            return Err(format!("{name}: a pattern after bodies were joined"));
+                        }
+                        p["bodies"] = json!([seed]);
+                        p["body_names"] = json!(names);
+                        if extra.is_empty() {
+                            extra_from = Some((before, n0, name.clone()));
+                        }
+                        whole_starts(&mut c);
+                        bodies += names.len();
+                        made.extend(names.iter().cloned());
+                        extra.extend(names);
+                    }
+                    n += 1;
+                    c.push(json!({"command": "solid.pattern.rectangular", "params": p}));
+                }
+            }
+            // drilled holes: plain, counterbored or countersunk, to a depth or right through
+            "hole" => {
+                let v = &op["value"];
+                if bodies == 0 {
+                    return Err(format!("{name}: no body to drill"));
+                }
+                let targets = match bodies {
+                    1 => None,
+                    _ => Some(acts_on(&v["targets"], "cut", bodies, &made, &extra, body).ok_or(format!("{name}: a hole with {bodies} bodies to choose from"))?.1),
+                };
+                let sh = &v["shape"];
+                if sh["kind"] != "bore" {
+                    return Err(format!("{name}: a {} hole", sh["kind"]));
+                }
+                let known = |a: &Value, what: &str| amount(&d, a).ok_or(format!("{name}: its {what} isn't known"));
+                let mut p = json!({"name": name, "type": "simple", "diameter": r6(known(&sh["diameter"], "diameter")?)});
+                match v["extent"]["kind"].as_str() {
+                    Some("amount") => p["depth"] = json!(r6(known(&v["extent"]["value"], "depth")?)),
+                    Some("through_all") => {}
+                    other => return Err(format!("{name}: a hole that ends {}", other.unwrap_or("somewhere"))),
+                }
+                match sh["bottom"]["kind"].as_str() {
+                    None | Some("flat") => {}
+                    Some("drill_point") if sh["bottom"]["value"]["depth_to"] == "shoulder" => {
+                        p["type"] = json!("drilled");
+                        p["tip_angle"] = json!(r6(known(&sh["bottom"]["value"]["angle"], "point's angle")?.to_degrees()));
+                    }
+                    Some(other) => return Err(format!("{name}: a hole with a {other} bottom")),
+                }
+                let head = &sh["head"]["value"];
+                match sh["head"]["kind"].as_str() {
+                    None | Some("plain") => {}
+                    Some("counterbore") => {
+                        p["type"] = json!("counterbore");
+                        p["cb_diameter"] = json!(r6(known(&head["diameter"], "counterbore")?));
+                        p["cb_depth"] = json!(r6(known(&head["depth"], "counterbore's depth")?));
+                    }
+                    Some("countersink") => {
+                        p["type"] = json!("countersink");
+                        p["cs_diameter"] = json!(r6(known(&head["diameter"], "countersink")?));
+                        p["cs_angle"] = json!(r6(known(&head["angle"], "countersink's angle")?.to_degrees()));
+                    }
+                    Some(other) => return Err(format!("{name}: a hole with a {other} head")),
+                }
+                let pos = &v["positions"];
+                let at: Option<Vec<V3>> = match pos["kind"].as_str() {
+                    Some("placed") => pos["value"].as_array().and_then(|a| a.iter().map(|q| v3(&q["resolved"])).collect()),
+                    Some("points") => pos["value"]["points"]["picks"]["value"].as_array().and_then(|a| a.iter().map(|pk| sketch_point(&d, pk)).collect()),
+                    _ => None,
+                };
+                let at = at.filter(|a| !a.is_empty()).ok_or(format!("{name}: where it is isn't known"))?;
+                let dir = v3(&v["direction"]["resolved"]).ok_or(format!("{name}: its direction isn't known"))?;
+                n += 1;
+                for (i, q) in at.iter().enumerate() {
+                    let mut p = p.clone();
+                    // (measured from the point itself, on a face or not, as Fusion does)
+                    p["position"] = json!(q.map(r6));
+                    p["direction"] = json!(dir.map(r6));
+                    p["measure_from"] = json!("position");
+                    if let Some(t) = &targets {
+                        p["targets"] = json!(t);
+                    }
+                    if i > 0 {
+                        p["name"] = json!(format!("{name}, {}", i + 1));
+                    }
+                    c.push(json!({"command": "solid.hole", "params": p}));
+                }
+            }
             "pattern" if op["value"]["layout"]["kind"] == "mirror" && op["value"]["seeds"]["kind"] == "features" => {
                 if bodies != 1 {
                     return Err(format!("{name}: a mirror with {bodies} bodies"));
@@ -2582,6 +2729,43 @@ fn joined(tools: &[String], stays: &str, made: &mut [String], extra: &mut Vec<St
     }
 }
 
+/// Two bodies' names changed for each other in a command, its own name and those of features and
+/// sketches left as they are.
+fn swap_names(v: &mut Value, a: &str, b: &str) {
+    match v {
+        Value::String(s) if s == a => *s = b.to_string(),
+        Value::String(s) if s == b => *s = a.to_string(),
+        Value::Array(l) => l.iter_mut().for_each(|x| swap_names(x, a, b)),
+        Value::Object(o) => o.iter_mut().filter(|(k, _)| !matches!(k.as_str(), "name" | "features" | "sketch")).for_each(|(_, x)| swap_names(x, a, b)),
+        _ => {}
+    }
+}
+
+/// The features a pattern copies, by name, each made by the commands so far.
+fn seed_features(d: &Design, c: &[Value], v: &Value, name: &str) -> Result<Vec<String>, String> {
+    let mut seeds: Vec<String> = Vec::new();
+    for pk in v["seeds"]["features"]["picks"]["value"].as_array().into_iter().flatten() {
+        let fname = pk["target"]["value"].as_str().and_then(|id| d.feats.get(id)).and_then(|f| f["name"].as_str()).ok_or(format!("{name}: a pattern of a feature not known"))?;
+        if !c.iter().any(|x| x["params"]["name"] == fname) {
+            return Err(format!("{name}: a pattern of {fname}, which the replay didn't make"));
+        }
+        seeds.push(fname.to_string());
+    }
+    if seeds.is_empty() {
+        return Err(format!("{name}: a pattern of no features"));
+    }
+    Ok(seeds)
+}
+
+/// Where a picked sketch point lies in the model.
+fn sketch_point(d: &Design, pick: &Value) -> Option<V3> {
+    let e = d.entities.get(pick["target"]["value"].as_str().filter(|_| pick["target"]["kind"] == "sketch_entity")?)?;
+    let g = &e["definition"]["value"];
+    let (u, v) = (g["value"]["u"].as_f64().filter(|_| g["kind"] == "point")?, g["value"]["v"].as_f64()?);
+    let s = d.sketches.get(e["sketch"].as_str()?)?;
+    Some([0, 1, 2].map(|k| s.o[k] + s.x[k] * u + s.y[k] * v))
+}
+
 /// The bodies a cut or join works on, while several are apart: those a join takes into the one
 /// it is on, and that one (a cut: each it is on). None when that isn't known.
 fn acts_on(sel: &Value, op: &str, bodies: usize, made: &[String], extra: &[String], first: &str) -> Option<(Vec<String>, Vec<String>)> {
@@ -2636,14 +2820,120 @@ fn whole_starts(c: &mut [Value]) {
 }
 
 /// The commands with a region SolidCraft can't find by its curves (its own error, naming the
-/// step) left to the sketch, which holds only its regions' curves. None for any other error.
+/// step) left to the sketch, which holds only its regions' curves; or a thread it knows by another
+/// name, under that name. None for any other error.
 pub fn whole_sketch(cmds: &[Value], err: &str) -> Option<Vec<Value>> {
+    let k: usize = err.split("error: step ").nth(1)?.split(' ').next()?.parse().ok()?;
+    let mut out = cmds.to_vec();
+    // (a thread whose series Fusion names otherwise: SolidCraft's error gives its own name for it)
+    if let Some(own) = err.split("its size and pitch are `").nth(1).and_then(|t| t.split('`').next()) {
+        let p = &mut out.get_mut(k.checked_sub(1)?)?["params"];
+        if p["designation"] == own || !p["designation"].is_string() {
+            return None;
+        }
+        p["designation"] = json!(own);
+        return Some(out);
+    }
     if !err.contains("is bounded by exactly the curves") {
         return None;
     }
-    let k: usize = err.split("error: step ").nth(1)?.split(' ').next()?.parse().ok()?;
-    let mut out = cmds.to_vec();
     out.get_mut(k.checked_sub(1)?)?["params"].as_object_mut()?.remove("profiles")?;
+    Some(out)
+}
+
+/// The commands with the regions SolidCraft can't find by their curves (its own error, naming the
+/// step) each picked by a point well inside it instead: a line that starts on a region's edge and
+/// runs into it is part of the region's boundary to SolidCraft, and not to Fusion. None for any
+/// other error, or a region no such point is found for.
+pub fn regions_by_points(cmds: &[Value], err: &str) -> Option<Vec<Value>> {
+    if !err.contains("is bounded by exactly the curves") {
+        return None;
+    }
+    let k = err.split("error: step ").nth(1)?.split(' ').next()?.parse::<usize>().ok()?.checked_sub(1)?;
+    let step = cmds.get(k)?;
+    let first = cmds[..k].iter().rposition(|x| x["command"] == "sketch.create" && x["params"]["name"] == step["params"]["sketch"])?;
+    // the sketch's curves as polylines, under the names SolidCraft gives them
+    let pt = |v: &Value| -> Option<P2> { Some([v[0].as_f64()?, v[1].as_f64()?]) };
+    let round = |c: P2, r: f64, t0: f64, t1: f64| -> Vec<P2> {
+        let n = (((t1 - t0).abs() / 0.05).ceil() as usize).max(4);
+        (0..=n).map(|i| t0 + (t1 - t0) * i as f64 / n as f64).map(|t| [c[0] + r * t.cos(), c[1] + r * t.sin()]).collect()
+    };
+    let mut curves: HashMap<String, Vec<P2>> = HashMap::new();
+    let mut count: HashMap<char, usize> = HashMap::new();
+    for x in cmds[first + 1..k].iter().take_while(|x| x["command"] != "sketch.finish") {
+        let p = &x["params"];
+        let (letter, line) = match x["command"].as_str()? {
+            "sketch.line" => ('l', p["points"].as_array()?.iter().map(pt).collect::<Option<Vec<_>>>()?),
+            "sketch.circle.center" => ('c', round(pt(&p["center"])?, p["radius"].as_f64()?, 0.0, 2.0 * std::f64::consts::PI)),
+            "sketch.arc.three_point" => {
+                let (a, m, b) = (&pt(&p["start"])?, &pt(&p["through"])?, &pt(&p["end"])?);
+                let d = 2.0 * (a[0] * (m[1] - b[1]) + m[0] * (b[1] - a[1]) + b[0] * (a[1] - m[1]));
+                if d.abs() < 1e-12 {
+                    return None;
+                }
+                let sq = |p: &P2| p[0] * p[0] + p[1] * p[1];
+                let o = [(sq(a) * (m[1] - b[1]) + sq(m) * (b[1] - a[1]) + sq(b) * (a[1] - m[1])) / d, (sq(a) * (b[0] - m[0]) + sq(m) * (a[0] - b[0]) + sq(b) * (m[0] - a[0])) / d];
+                let at = |p: &P2| (p[1] - o[1]).atan2(p[0] - o[0]);
+                let (tau, t0) = (2.0 * std::f64::consts::PI, at(a));
+                let (tm, t1) = ((at(m) - t0).rem_euclid(tau), (at(b) - t0).rem_euclid(tau));
+                ('a', round(o, (sq(&[a[0] - o[0], a[1] - o[1]])).sqrt(), t0, if tm <= t1 { t0 + t1 } else { t0 + t1 - tau }))
+            }
+            _ => return None,
+        };
+        let n = count.entry(letter).or_insert(0);
+        *n += 1;
+        curves.insert(format!("{letter}{n}"), line);
+    }
+    // (in a loop when a ray from the point crosses its curves an odd number of times)
+    let within = |q: P2, lp: &Value| -> Option<bool> {
+        let mut odd = false;
+        for c in lp["curves"].as_array()? {
+            for w in curves.get(c.as_str()?)?.windows(2) {
+                if (w[0][1] > q[1]) != (w[1][1] > q[1]) && q[0] < w[0][0] + (q[1] - w[0][1]) / (w[1][1] - w[0][1]) * (w[1][0] - w[0][0]) {
+                    odd = !odd;
+                }
+            }
+        }
+        Some(odd)
+    };
+    let clear = |q: P2| -> f64 {
+        curves.values().flat_map(|c| c.windows(2)).map(|w| {
+            let (e, f) = ([w[1][0] - w[0][0], w[1][1] - w[0][1]], [q[0] - w[0][0], q[1] - w[0][1]]);
+            let t = ((e[0] * f[0] + e[1] * f[1]) / (e[0] * e[0] + e[1] * e[1]).max(1e-30)).clamp(0.0, 1.0);
+            (f[0] - t * e[0]).hypot(f[1] - t * e[1])
+        }).fold(f64::MAX, f64::min)
+    };
+    let mut picks = Vec::new();
+    for pr in step["params"]["profiles"].as_array()? {
+        let Some(loops) = pr["loops"].as_array() else {
+            picks.push(pr.clone());
+            continue;
+        };
+        let (outer, holes): (Vec<&Value>, Vec<&Value>) = loops.iter().partition(|l| l["outer"] == true);
+        let [outer] = outer.as_slice() else { return None };
+        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for q in outer["curves"].as_array()?.iter().filter_map(|c| curves.get(c.as_str()?)).flatten() {
+            for i in 0..2 {
+                lo[i] = lo[i].min(q[i]);
+                hi[i] = hi[i].max(q[i]);
+            }
+        }
+        const N: usize = 48;
+        let mut best: Option<(f64, P2)> = None;
+        for i in 0..N * N {
+            let q = [lo[0] + (hi[0] - lo[0]) * ((i % N) as f64 + 0.5) / N as f64, lo[1] + (hi[1] - lo[1]) * ((i / N) as f64 + 0.5) / N as f64];
+            if !within(q, outer)? || holes.iter().any(|h| within(q, h) != Some(false)) {
+                continue;
+            }
+            let r = clear(q);
+            if best.is_none_or(|(b, _)| r > b) {
+                best = Some((r, q));
+            }
+        }
+        picks.push(json!({"point": best.filter(|b| b.0 > 1e-3)?.1.map(r6)}));
+    }
+    let mut out = cmds.to_vec();
+    out[k]["params"]["profiles"] = json!(picks);
     Some(out)
 }
 

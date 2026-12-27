@@ -882,6 +882,10 @@ impl Translator {
                 self.finished.push(s);
             }
             "solid.extrude" => {
+                // (drawn from a face already there: written another way in the file, not known yet)
+                if !p["faces"].is_null() {
+                    return Err(bad());
+                }
                 let (sid, k) = self.sketch_ref(&p["sketch"])?;
                 let d = num(&p["distance"]).ok_or_else(bad)?;
                 let mut extent = Map::new();
@@ -914,6 +918,9 @@ impl Translator {
                     None if p["profiles"] == "auto" => profiles_of(&self.finished[k], true).unwrap_or_else(|_| json!({"type": "all"})),
                     None => profiles(&self.finished[k])?,
                 });
+                if p["touching"].is_string() {
+                    f.insert("touching".into(), p["touching"].clone());
+                }
                 if operation(&p["operation"]) == "new_body" {
                     Self::new_body_names(&mut f, p);
                 } else {
@@ -1039,8 +1046,9 @@ impl Translator {
             }
             "solid.thread" => {
                 f.insert("type".into(), json!("thread"));
-                f.insert("designation".into(), p["designation"].clone());
-                if let Some(series) = p["designation"].as_str().and_then(thread_series) {
+                let own = p["designation"].as_str().map(own_series);
+                f.insert("designation".into(), json!(own));
+                if let Some(series) = own.as_deref().and_then(thread_series) {
                     f.insert("series".into(), json!(series));
                 }
                 f.insert("face".into(), json!(pt3(&p["face"]).ok_or_else(bad)?));
@@ -1095,6 +1103,68 @@ impl Translator {
                     "pattern".into(),
                     json!({"type": "circular", "angle": "360 deg", "count": text(num(&p["count"]).ok_or_else(bad)?), "axis": pt3(&ax["dir"]).ok_or_else(bad)?, "origin": pt3(&ax["origin"]).ok_or_else(bad)?}),
                 );
+                self.push(f, &p["name"]);
+            }
+            "solid.pattern.rectangular" => {
+                let feats: Vec<u64> = p["features"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|n| n.as_str().and_then(|n| self.by_name.get(n).copied()).ok_or_else(|| format!("a pattern of a feature not made before it: {n}")))
+                    .collect::<Result<_, _>>()?;
+                let mut run = json!({"type": "rectangular"});
+                for k in 1..=2 {
+                    let (dir, count, spacing) = (format!("dir{k}"), format!("count{k}"), format!("spacing{k}"));
+                    if k == 2 && p[&dir].is_null() {
+                        break;
+                    }
+                    run[&dir] = json!(pt3(&p[&dir]).ok_or_else(bad)?);
+                    run[&count] = json!(text(num(&p[&count]).ok_or_else(bad)?));
+                    run[&spacing] = json!(text(num(&p[&spacing]).ok_or_else(bad)?));
+                }
+                f.insert("type".into(), json!("pattern"));
+                f.insert("blend_copies_together".into(), json!(true));
+                f.insert("features".into(), json!(feats));
+                if !p["bodies"].is_null() {
+                    f.insert("bodies".into(), names(&p["bodies"]));
+                    f.insert("requested_body_names".into(), p["body_names"].clone());
+                    f.insert("body_names".into(), p["body_names"].clone());
+                }
+                f.insert("pattern".into(), run);
+                self.push(f, &p["name"]);
+            }
+            "solid.hole" => {
+                // (a plain hole with a point is a drilled one, as SolidCraft keeps it)
+                let kind = match p["type"].as_str().unwrap_or("simple") {
+                    "simple" if num(&p["tip_angle"]).is_some() => "drilled",
+                    k => k,
+                };
+                let sizes: &[&str] = match kind {
+                    "simple" => &[],
+                    "drilled" => &["tip_angle"],
+                    "counterbore" => &["cb_diameter", "cb_depth"],
+                    "countersink" => &["cs_diameter", "cs_angle"],
+                    _ => return Err(bad()),
+                };
+                let mut hole = json!({"type": kind});
+                for k in sizes {
+                    hole[*k] = json!(text(num(&p[*k]).ok_or_else(bad)?));
+                }
+                if let Some(t) = num(&p["tip_angle"]) {
+                    hole["tip_angle"] = json!(text(t));
+                }
+                f.insert("type".into(), json!("hole"));
+                f.insert("hole".into(), hole);
+                f.insert("diameter".into(), json!(text(num(&p["diameter"]).ok_or_else(bad)?)));
+                if let Some(d) = num(&p["depth"]) {
+                    f.insert("depth".into(), json!(text(d)));
+                }
+                f.insert("position".into(), json!(pt3(&p["position"]).ok_or_else(bad)?));
+                f.insert("direction".into(), json!(pt3(&p["direction"]).ok_or_else(bad)?));
+                f.insert("measure_from".into(), p["measure_from"].clone());
+                if !p["targets"].is_null() {
+                    f.insert("participants".into(), names(&p["targets"]));
+                }
                 self.push(f, &p["name"]);
             }
             "solid.coil" => {
@@ -1203,6 +1273,19 @@ impl Translator {
     }
 }
 
+/// A designation under the series SolidCraft knows it by: Fusion calls every fine pitch UNF
+/// (`#0-72 UNF`), where one outside the standard's fine series is UNS.
+fn own_series(d: &str) -> String {
+    const FINE: [&str; 24] = [
+        "#0-80", "#1-72", "#2-64", "#3-56", "#4-48", "#5-44", "#6-40", "#8-36", "#10-32", "#12-28", "1/4-28", "5/16-24", "3/8-24", "7/16-20", "1/2-20", "9/16-18", "5/8-18", "3/4-16",
+        "7/8-14", "1-12", "1 1/8-12", "1 1/4-12", "1 3/8-12", "1 1/2-12",
+    ];
+    match d.split_once(" UNF") {
+        Some((size, "")) if size.starts_with('#') && !FINE.contains(&size) => format!("{size} UNS"),
+        _ => d.to_string(),
+    }
+}
+
 /// The thread series SolidCraft records for a designation: none for ISO metric coarse (its
 /// default), as its Thread command writes it.
 fn thread_series(d: &str) -> Option<&'static str> {
@@ -1210,7 +1293,7 @@ fn thread_series(d: &str) -> Option<&'static str> {
     if d.len() > 2 && d[..2].eq_ignore_ascii_case("tr") && d.as_bytes()[2].is_ascii_digit() {
         return Some("trapezoidal");
     }
-    for (tag, s) in [(" UNEF", "unef"), (" UNF", "unf"), (" UNC", "unc"), (" UN", "un_constant_pitch")] {
+    for (tag, s) in [(" UNS", "uns"), (" UNEF", "unef"), (" UNF", "unf"), (" UNC", "unc"), (" UN", "un_constant_pitch")] {
         if d.contains(tag) {
             return Some(s);
         }
