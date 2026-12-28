@@ -722,7 +722,8 @@ pub fn body_candidates(cadir: &Value) -> Vec<(usize, String)> {
     let mut c = Vec::new();
     // (a body others were joined into: all of them followed together, first)
     for s in &solids {
-        if family(&d, s).len() > 1 {
+        let pieces = split_pieces(&d);
+        if family(&d, s).len() > 1 || pieces.contains(&s.as_str()) && family(&d, pieces[0]).len() > 1 {
             c.push((FAMILY, s.clone()));
         }
     }
@@ -1033,10 +1034,21 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
     // (every body made so far by name, in order, joined in or not: Fusion numbers them so)
     let mut made: Vec<String> = Vec::new();
     // (one body of several, a piece of one split across a plane: the body it was till then)
-    let mut whole: Option<&str> = ONE_OF.with(|o| o.borrow().clone()).and_then(|(k, solid)| split_from(&d, k, &solid));
+    let whole: Option<&str> = ONE_OF.with(|o| o.borrow().clone()).and_then(|(k, solid)| split_from(&d, k, &solid));
+    // (the pieces of a split made later: one body till then)
+    let pieces = split_pieces(&d);
+    let one_of = ONE_OF.with(|o| o.borrow().clone());
+    let whole = whole.or_else(|| one_of.as_ref().filter(|(_, s)| pieces.contains(&s.as_str())).map(|_| pieces[0]));
     let cut_from = whole;
+    // (or the mirror image of another, which it was till then)
+    let image_of: Option<&str> = ONE_OF.with(|o| o.borrow().clone()).filter(|(k, _)| *k != FAMILY && cut_from.is_none()).and_then(|(_, solid)| mirrored_from(&d, &solid));
+    let mut whole = whole.or(image_of);
     // (one body others are joined into: all their numbers)
-    let fam: Vec<usize> = ONE_OF.with(|o| o.borrow().clone()).filter(|(k, _)| *k == FAMILY).map_or(Vec::new(), |(_, s)| family(&d, &s));
+    let mut fam: Vec<usize> = ONE_OF.with(|o| o.borrow().clone()).filter(|(k, _)| *k == FAMILY).map_or(Vec::new(), |(_, s)| family(&d, &s));
+    if let Some((_, s)) = one_of.as_ref().filter(|(k, s)| *k == FAMILY && pieces.contains(&s.as_str())) {
+        fam = family(&d, pieces[0]);
+        fam.extend(body_no(s).filter(|n| !fam.contains(n)));
+    }
     // (after a split into pattern halves: the finished half kept)
     let mut kept_half: Option<String> = None;
     // (its side: a point on the plane, and the way to it)
@@ -1075,8 +1087,12 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
             // (the only body there is till the split: every step before it is on that)
             let sole = whole == Some("");
             let solid = whole.map_or(solid, |w| w.to_string());
-            if kind == "split" {
+            if kind == "split" || image_of.is_some() && kind == "pattern" && v["layout"]["kind"] == "mirror" && v["seeds"]["kind"] == "bodies" {
                 whole = None;
+                // (from here on, only what names this piece)
+                if kind == "split" && k == FAMILY && pieces.contains(&one_of.as_ref().map_or("", |x| x.1.as_str())) {
+                    fam = one_of.as_ref().and_then(|x| body_no(&x.1)).into_iter().collect();
+                }
             }
             if !matches!(kind, "sketch" | "datum" | "place" | "native" | "spatial_sketch" | "joint" | "rigid_group") {
                 if v["output"]["boolean"]["kind"] == "new_body" {
@@ -1121,9 +1137,18 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                                 break;
                             }
                         }
-                        Some(bs) if !bs.contains(&solid.as_str()) => continue,
+                        // (on the piece a later split makes of this one)
+                        Some(bs) if whole.is_some() && bs.iter().all(|b| *b == solid || pieces.contains(b)) => {
+                            if bodies == 0 {
+                                stop = Some(format!("{name}: a step on a body made before it"));
+                                break;
+                            }
+                        }
+                        Some(bs) if !bs.contains(&solid.as_str()) && !(kind == "split" && one_of.as_ref().is_some_and(|(_, s)| pieces.contains(&s.as_str()))) => continue,
                         // (a cut through several: here, through this one)
                         Some(_) if v["output"]["boolean"]["op"]["kind"] == "cut" || kind == "split" => {}
+                        // (rounds on both sides of a mirror: those on this one's)
+                        Some(_) if matches!(kind, "fillet" | "chamfer") && kept_side.is_some() => {}
                         Some(_) => {
                             stop = Some(format!("{name}: a step on two bodies"));
                             break;
@@ -1141,7 +1166,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                         }) => continue,
                         // (and otherwise by where its profile and picks lie)
                         None => match body_by_place(&d, v) {
-                            Some(b) if b == solid => {}
+                            Some(b) if b == solid || whole.is_some() && pieces.contains(&b) => {}
                             Some(_) => continue,
                             // (on this one, as far as can be told: the check catches one that isn't)
                             None if bodies > 0 => {}
@@ -1954,7 +1979,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 on_the_one(&mut c, bodies, body);
             }
             // the body made larger or smaller about a point
-            "transform_bodies" => {
+            "transform_bodies" if op["value"]["transformation"]["steps"][0]["kind"] == "scale" || bodies != 1 || !extra.is_empty() => {
                 let v = &op["value"];
                 let steps = v["transformation"]["steps"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
                 let (1, "scale", "move", 1) = (steps.len(), steps.first().and_then(|t| t["kind"].as_str()).unwrap_or(""), v["mode"]["kind"].as_str().unwrap_or(""), bodies) else {
@@ -2198,10 +2223,12 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 let v = &op["value"];
                 let m = &v["mode"];
                 let keep = SPLIT_KEEP.with(|k| k.borrow().clone()).or_else(|| cut_from.is_some().then(|| ONE_OF.with(|o| o.borrow().as_ref().map(|x| x.1.clone()))).flatten()).or_else(|| one_shown(cadir)).ok_or(format!("{name}: a split step the replay can't make yet"))?;
-                if bodies != 1 || m["kind"] != "by_tools" || m["tools"]["kind"] != "plane" || m["kept"]["kind"] != "all" {
+                // (a plane the file doesn't give: where the two pieces meet)
+                let met = if m["tools"]["kind"] == "geometry" && pieces.contains(&keep.as_str()) { meeting_plane(&d, pieces[0], pieces[1]) } else { None };
+                if bodies != 1 || m["kind"] != "by_tools" || m["tools"]["kind"] != "plane" && met.is_none() || m["kept"]["kind"] != "all" {
                     return Err(format!("{name}: a split the replay can't make yet"));
                 }
-                let (po, pn) = split_plane(&d, &m["tools"]).ok_or(format!("{name}: its plane isn't known"))?;
+                let (po, pn) = met.or_else(|| split_plane(&d, &m["tools"])).ok_or(format!("{name}: its plane isn't known"))?;
                 let bx = d.boxes.get(keep.as_str()).ok_or(format!("{name}: the half kept isn't known"))?;
                 let ctr = [(bx[0] + bx[3]) / 2.0, (bx[1] + bx[4]) / 2.0, (bx[2] + bx[5]) / 2.0];
                 let side = (ctr[0] - po[0]) * pn[0] + (ctr[1] - po[1]) * pn[1] + (ctr[2] - po[2]) * pn[2];
@@ -2221,6 +2248,40 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 let gone: Vec<&str> = op["value"]["bodies"]["picks"]["value"].as_array().into_iter().flatten().filter_map(|p| p["resolved"][0]["value"].as_str()).collect();
                 own.is_some_and(|o| !gone.is_empty() && !gone.contains(&o.as_str()))
             } => {}
+            // (the only body so far taken away, before the one the finished design has is started)
+            "delete_bodies" if bodies == 1 && extra.is_empty() && kept_half.is_none() && ONE_OF.with(|o| o.borrow().is_none()) && op["value"]["retain"] == "delete_selected" && {
+                let gone: Vec<&str> = op["value"]["bodies"]["picks"]["value"].as_array().into_iter().flatten().filter_map(|p| p["resolved"][0]["value"].as_str()).collect();
+                let kept: Vec<&str> = d.geom["bodies"].as_array().into_iter().flatten().filter(|b| b["kind"] == "solid" && b["visible"] != false).filter_map(|b| b["id"].as_str()).collect();
+                !gone.is_empty() && gone.iter().all(|g| !kept.contains(g))
+            } => {
+                c.clear();
+                n = 0;
+                bodies = 0;
+            }
+            // a body moved or turned as a whole
+            "transform_bodies" if op["value"]["mode"]["kind"] == "move" && bodies == 1 && extra.is_empty() => {
+                let rows: Vec<Vec<f64>> = op["value"]["transformation"]["resolved"].as_array().into_iter().flatten().map(|r| r.as_array().into_iter().flatten().filter_map(|x| x.as_f64()).collect()).collect();
+                if rows.len() < 3 || rows.iter().take(3).any(|r| r.len() != 4) {
+                    return Err(format!("{name}: a move that isn't known"));
+                }
+                let col = |k: usize| [rows[0][k], rows[1][k], rows[2][k]];
+                let rigid = (0..3).all(|i| (0..3).all(|j| (dot(col(i), col(j)) - if i == j { 1.0 } else { 0.0 }).abs() < 1e-7));
+                let (u, v, w) = (col(0), col(1), col(2));
+                let hand = dot([u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]], w);
+                if !rigid || hand < 0.0 {
+                    return Err(format!("{name}: a move that isn't rigid"));
+                }
+                let turned = (0..3).any(|i| (rows[i][i] - 1.0).abs() > 1e-9);
+                let by = col(3);
+                if turned || by.iter().any(|x| x.abs() > 1e-6) {
+                    n += 1;
+                    c.push(if turned {
+                        json!({"command": "solid.move", "params": {"bodies": [body], "matrix": rows[..3], "tolerance": 1e-6, "name": name}})
+                    } else {
+                        json!({"command": "solid.move", "params": {"bodies": [body], "translate": by.map(r6), "name": name}})
+                    });
+                }
+            }
             // a pattern's features mirrored across a plane
             // copies in a row, or rows of them: of features, or of one body as bodies beside it
             "pattern" if op["value"]["layout"]["kind"] == "linear" && matches!(op["value"]["seeds"]["kind"].as_str(), Some("features" | "bodies")) => {
@@ -2380,6 +2441,24 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     return Err(format!("{name}: a mirror of {seeds} bodies"));
                 }
                 let Some((po, pn)) = mirror_plane(&d, op) else { return Err(format!("{name}: its plane isn't known")) };
+                // (one of the two alone: this half as it is, or its image with the first taken away)
+                if let Some((_, solid)) = ONE_OF.with(|o| o.borrow().clone()).filter(|(k, _)| *k != FAMILY) {
+                    let bx = d.boxes.get(solid.as_str()).ok_or(format!("{name}: the half kept isn't known"))?;
+                    let side = (0..3).map(|k| ((bx[k] + bx[k + 3]) / 2.0 - po[k]) * pn[k]).sum::<f64>();
+                    if image_of.is_some() {
+                        let first = format!("{body} (first half)");
+                        for x in c.iter_mut() {
+                            swap_names(x, body, &first);
+                        }
+                        n += 1;
+                        c.push(json!({"command": "solid.mirror", "params": {"bodies": [first], "plane": {"origin": po, "normal": pn}, "body_name": body, "name": name}}));
+                        c.push(json!({"command": "solid.remove", "params": {"bodies": [first], "name": format!("{name} (its image kept)")}}));
+                    }
+                    if side.abs() > 1e-6 {
+                        kept_side = Some((po, if side > 0.0 { pn } else { [-pn[0], -pn[1], -pn[2]] }));
+                    }
+                    return Ok(());
+                }
                 if HALF_ONLY.with(|h| h.get()) {
                     // (the half alone: the mirror is made after it, by the caller)
                     halted = true;
@@ -3757,7 +3836,9 @@ fn inside_face_of<'a>(get: &dyn Fn(&str, &str) -> Option<&'a Value>, pk: &Value,
     let face = get("faces", fid)?;
     // (a round wall: at some way round it, the middle of the widest stretch between its edges)
     let g = &get("surfaces", face["surface"].as_str()?)?["geometry"]["value"];
-    if let (true, Some(o), Some(a), Some(rad)) = (g["kind"] == "cylinder", v3(&g["origin"]), v3(&g["axis"]), g["radius"].as_f64()) {
+    // (a cone's widens along its axis)
+    let slope = if g["kind"] == "cone" && (g["ratio"].is_null() || g["ratio"] == 1.0) { g["half_angle"].as_f64().map(f64::tan) } else { None };
+    if let (true, Some(o), Some(a), Some(rad)) = (g["kind"] == "cylinder" || slope.is_some(), v3(&g["origin"]), v3(&g["axis"]), g["radius"].as_f64()) {
         let k = (0..3).min_by(|&i, &j| a[i].abs().total_cmp(&a[j].abs()))?;
         let mut x = [0.0; 3];
         x[k] = 1.0;
@@ -3807,6 +3888,7 @@ fn inside_face_of<'a>(get: &dyn Fn(&str, &str) -> Option<&'a Value>, pk: &Value,
             }
         }
         let (_, th, t) = best.filter(|b| b.0 > 1e-3)?;
+        let rad = rad + t * slope.unwrap_or(0.0);
         return Some(std::array::from_fn(|i| o[i] + rad * (th.cos() * x[i] + th.sin() * y[i]) + t * a[i]));
     }
     let (o, n) = match (v3(&srf["origin"]), v3(&srf["normal"])) {
@@ -4078,6 +4160,81 @@ fn split_from<'a>(d: &Design<'a>, k: usize, solid: &str) -> Option<&'a str> {
     };
     let before = |b: &str| live[..at].iter().any(|f| step_bodies(d, &f["definition"]["operation"]["value"]).is_some_and(|x| x.contains(&b)));
     (from == solid || !before(solid)).then_some(from)
+}
+
+/// The plane two finished bodies meet at, when they lie on either side of one square to an axis:
+/// a point on it and its normal. What split them, when the file doesn't say.
+fn meeting_plane(d: &Design, a: &str, b: &str) -> Option<(V3, V3)> {
+    let (p, q) = (d.boxes.get(a)?, d.boxes.get(b)?);
+    let mut at: Option<(V3, V3)> = None;
+    for k in 0..3 {
+        for (hi, lo) in [(p[k + 3], q[k]), (q[k + 3], p[k])] {
+            if (hi - lo).abs() < 1e-4 {
+                if at.is_some() {
+                    return None;
+                }
+                let (mut o, mut n) = ([0.0; 3], [0.0; 3]);
+                o[k] = 0.5 * (hi + lo);
+                n[k] = 1.0;
+                at = Some((o, n));
+            }
+        }
+    }
+    at
+}
+
+/// The finished bodies that one split across a plane made of one body, the one that kept its name
+/// first: until the split they are the same body, whichever of them a step's picks ended up on.
+fn split_pieces<'a>(d: &Design<'a>) -> Vec<&'a str> {
+    let live: Vec<&'a Value> = d.order.iter().filter_map(|id| d.feats.get(*id).copied()).filter(|f| f["suppressed"]["value"] != true).collect();
+    let mut splits = live.iter().enumerate().filter(|(_, f)| f["definition"]["operation"]["kind"] == "split");
+    let Some((at, f)) = splits.next() else { return Vec::new() };
+    let m = &f["definition"]["operation"]["value"]["mode"];
+    let unsaid = m["tools"]["kind"] == "geometry" && m["tools"]["tools"]["picks"]["value"].as_array().is_some_and(|p| p.len() == 1 && p[0]["resolved"].is_null());
+    if splits.next().is_some() || m["tools"]["kind"] != "plane" && !unsaid || m["kept"]["kind"] != "all" {
+        return Vec::new();
+    }
+    let Some(from) = step_bodies(d, &m["targets"]).filter(|b| b.len() == 1).map(|b| b[0]) else { return Vec::new() };
+    // (numbered after every body there was before it)
+    let made = live[..at]
+        .iter()
+        .filter(|f| {
+            let op = &f["definition"]["operation"];
+            op["value"]["output"]["boolean"]["kind"] == "new_body" || op["kind"] == "pattern" && op["value"]["seeds"]["kind"] == "bodies"
+        })
+        .count();
+    let solids = d.geom["bodies"].as_array().into_iter().flatten().filter(|b| b["kind"] == "solid").filter_map(|b| b["id"].as_str());
+    let mut new: Vec<&'a str> = solids.filter(|b| *b != from && body_no(b).is_some_and(|n| n > made)).collect();
+    // (one more than the split could make: some other step's)
+    if new.len() != 1 || live[at + 1..].iter().any(|f| f["definition"]["operation"]["value"]["output"]["boolean"]["kind"] == "new_body") {
+        return Vec::new();
+    }
+    if unsaid && meeting_plane(d, from, new[0]).is_none() {
+        return Vec::new();
+    }
+    new.insert(0, from);
+    new
+}
+
+/// The finished body that `solid` was made from as its mirror image (a pattern's other half), when
+/// one mirror of one body made it and no step before that worked on it.
+fn mirrored_from<'a>(d: &Design<'a>, solid: &str) -> Option<&'a str> {
+    let live: Vec<&'a Value> = d.order.iter().filter_map(|id| d.feats.get(*id).copied()).filter(|f| f["suppressed"]["value"] != true).collect();
+    let of = |f: &Value| {
+        let op = &f["definition"]["operation"];
+        op["kind"] == "pattern" && op["value"]["layout"]["kind"] == "mirror" && op["value"]["seeds"]["kind"] == "bodies"
+    };
+    let at = live.iter().position(|f| of(f))?;
+    if live[at + 1..].iter().any(|f| of(f)) {
+        return None;
+    }
+    let picks = live[at]["definition"]["operation"]["value"]["seeds"]["bodies"]["picks"]["value"].as_array().filter(|p| p.len() == 1)?;
+    let rs = picks[0]["resolved"].as_array().filter(|r| r.len() == 1)?;
+    let from = rs[0]["value"].as_str().filter(|b| *b != solid && d.boxes.contains_key(b))?;
+    // (numbered after the bodies started before it)
+    let starts = live[..at].iter().filter(|f| f["definition"]["operation"]["value"]["output"]["boolean"]["kind"] == "new_body").count();
+    let before = live[..at].iter().any(|f| step_bodies(d, &f["definition"]["operation"]["value"]).is_some_and(|x| x.contains(&solid)));
+    (!before && body_no(solid).is_some_and(|n| n > starts)).then_some(from)
 }
 
 /// A design split into two pattern halves across a plane, kept as two bodies: the half Fusion

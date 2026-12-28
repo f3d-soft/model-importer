@@ -1236,7 +1236,11 @@ impl Translator {
             }
             "solid.move" => {
                 // a rigid placement (a 3x4 matrix, rows): rotation about the origin, then a move
-                let m = p["matrix"].as_array().filter(|r| r.len() == 3).ok_or_else(bad)?;
+                // (or the move alone)
+                let t = &p["translate"];
+                let straight = json!([[1.0, 0.0, 0.0, t[0]], [0.0, 1.0, 0.0, t[1]], [0.0, 0.0, 1.0, t[2]]]);
+                let m = if p["matrix"].is_null() { &straight } else { &p["matrix"] };
+                let m = m.as_array().filter(|r| r.len() == 3).ok_or_else(bad)?;
                 let mut r = [[0.0; 4]; 3];
                 for (i, row) in m.iter().enumerate() {
                     for j in 0..4 {
