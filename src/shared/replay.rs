@@ -735,6 +735,19 @@ pub fn body_candidates(cadir: &Value) -> Vec<(usize, String)> {
     c
 }
 
+/// The ways the timeline might make `solid` (`body_candidates`), when it is a piece of a body one
+/// split cut in two; empty for any other. (File Importer replays only these of several bodies.)
+#[allow(dead_code)]
+pub fn split_candidates(cadir: &Value, solid: &str) -> Vec<(usize, String)> {
+    let Ok(d) = read(cadir) else { return Vec::new() };
+    let own: Vec<(usize, String)> = body_candidates(cadir).into_iter().filter(|c| c.1 == solid).collect();
+    if split_pieces(&d).contains(&solid) || own.iter().any(|(k, _)| *k != FAMILY && split_from(&d, *k, solid).is_some()) {
+        own
+    } else {
+        Vec::new()
+    }
+}
+
 /// An amount: a number, a parameter, or either negated.
 fn amount(d: &Design, a: &Value) -> Option<f64> {
     match a["kind"].as_str()? {

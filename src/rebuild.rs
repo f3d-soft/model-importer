@@ -16,6 +16,9 @@ const PLANS_TRIED: usize = 3;
 /// After this long (ms) no more test builds are started: the bodies not yet rebuilt stay
 /// imported, so the import ends well inside the app's deadline for it.
 pub const BUDGET_MS: u64 = 120_000;
+/// After this long (ms) no more ways to make a split part's half are tried, which leaves time for
+/// the rest of the design.
+const SPLIT_MS: u64 = 60_000;
 const OUT_OF_TIME: &str = "out of time (SolidCraft's test builds took the time the import has)";
 
 /// SolidCraft's test builds: a design staged, then read-only commands run on it.
@@ -138,7 +141,7 @@ fn prefixed(cmds: &[Value], prefix: &str) -> Vec<Value> {
 
 /// One body (`part`, the design holding only it; `orig`, it as SolidCraft measures the import):
 /// recognised, built on its own at each level and checked by its volume and box.
-pub fn one_body(part: &Doc, tsv: &str, specs: &[(f64, String)], orig: &Body, orig_skin: Option<Skin>, native_name: &str, timeline: Option<&Value>, ev: &mut dyn Eval, cancelled: &dyn Fn() -> bool) -> Result<Rebuilt, String> {
+pub fn one_body(part: &Doc, tsv: &str, specs: &[(f64, String)], orig: &Body, orig_skin: Option<Skin>, native_name: &str, timeline: Option<&Value>, ways: &[(usize, String)], ev: &mut dyn Eval, cancelled: &dyn Fn() -> bool) -> Result<Rebuilt, String> {
     let cadir = part.geometry_json()?;
     let samples = part.face_samples();
     let read = brep::load_text(&cadir, tsv, Some(&samples));
@@ -151,14 +154,36 @@ pub fn one_body(part: &Doc, tsv: &str, specs: &[(f64, String)], orig: &Body, ori
             crate::replay::ROUNDS.with(|p| *p.borrow_mut() = b.faces.iter().filter_map(|f| match f.surf { brep::Surf::Cyl { o, a, r } if !f.tris.is_empty() => Some((o, a, r, f.tris.clone())), _ => None }).collect());
             crate::replay::WORK.with(|w| *w.borrow_mut() = Some(std::path::PathBuf::new()));
         }
-        match replayed(t, orig, orig_skin, native_name, ev) {
-            Ok(r) => return Ok(r),
-            Err(e) => {
-                if e == OUT_OF_TIME {
-                    return Err(e);
+        // (a split part's half: each way the timeline might make it, until one checks)
+        let mut tried = Vec::new();
+        let each: Vec<Option<&(usize, String)>> = if ways.is_empty() { vec![None] } else { ways.iter().map(Some).collect() };
+        for way in each {
+            if cancelled() {
+                return Err("cancelled".into());
+            }
+            if way.is_some() && ev.elapsed_ms() > SPLIT_MS {
+                break;
+            }
+            crate::replay::ONE_OF.with(|x| *x.borrow_mut() = way.cloned());
+            let made = script_measuring(t, native_name, ev);
+            crate::replay::ONE_OF.with(|x| *x.borrow_mut() = None);
+            let checked = match made {
+                Ok(c) if tried.contains(&c) => continue,
+                Ok(c) => {
+                    tried.push(c.clone());
+                    replayed(c, orig, orig_skin, native_name, ev)
                 }
-                if std::env::var_os("MI_DEBUG").is_some() {
-                    eprintln!("replay: {e}");
+                Err(e) => Err(e),
+            };
+            match checked {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    if e == OUT_OF_TIME {
+                        return Err(e);
+                    }
+                    if std::env::var_os("MI_DEBUG").is_some() {
+                        eprintln!("replay{}: {e}", way.map_or(String::new(), |w| format!(" as body {} ({})", w.0.wrapping_add(1), w.1)));
+                    }
                 }
             }
         }
@@ -264,6 +289,9 @@ pub fn one_body(part: &Doc, tsv: &str, specs: &[(f64, String)], orig: &Body, ori
 
 /// The replay's script, each text it writes measured by SolidCraft as it comes up.
 fn script_measuring(timeline: &Value, native_name: &str, ev: &mut dyn Eval) -> Result<Vec<Value>, String> {
+    if ev.elapsed_ms() > BUDGET_MS {
+        return Err(OUT_OF_TIME.into());
+    }
     crate::text::KNOWN.with(|k| k.borrow_mut().clear());
     for _ in 0..40 {
         crate::text::WANTED.with(|w| *w.borrow_mut() = None);
@@ -308,14 +336,13 @@ fn text_reach(params: &Value, ev: &mut dyn Eval) -> Result<[f64; 4], String> {
     Ok(r)
 }
 
-/// The body as Fusion's timeline (`timeline`, the design's full decode) builds it, replayed as
-/// the app replays it, checked against the original (`orig`) by its volume, box, centre of mass
+/// The body as Fusion's timeline builds it (`cmds`, the replay's script), as the app replays it,
+/// checked against the original (`orig`) by its volume, box, centre of mass
 /// and faces: nothing is left off, so the check is a close one.
-fn replayed(timeline: &Value, orig: &Body, orig_skin: Option<Skin>, native_name: &str, ev: &mut dyn Eval) -> Result<Rebuilt, String> {
+fn replayed(mut cmds: Vec<Value>, orig: &Body, orig_skin: Option<Skin>, native_name: &str, ev: &mut dyn Eval) -> Result<Rebuilt, String> {
     if ev.elapsed_ms() > BUDGET_MS {
         return Err(OUT_OF_TIME.into());
     }
-    let mut cmds = script_measuring(timeline, native_name, ev)?;
     let threads = crate::replay::THREADS.with(|t| t.borrow().clone());
     let texts = crate::replay::TEXTS.with(|t| t.borrow().clone());
     // (a thread Fusion modelled is cut here too, at its class, so the part measures as Fusion's)
@@ -513,7 +540,8 @@ pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dy
     let specs = doc.thread_specs();
     // (Fusion's timeline, replayed for a design of one body drawn where it is shown, as the app
     // replays it)
-    let timeline = if ids.len() == 1 && imported.len() == 1 && places.iter().all(|(_, at)| *at == IDENTITY) && std::env::var_os("MI_NO_REPLAY").is_none() {
+    // (and for the halves of a part split in two)
+    let timeline = if ids.len() == imported.len() && places.iter().all(|(_, at)| *at == IDENTITY) && std::env::var_os("MI_NO_REPLAY").is_none() {
         // (with Fusion's own text records, which hold the words and font, and the finished
         // part's geometry, which a thread's step is placed on)
         doc.design_json().ok().map(|mut d| {
@@ -532,6 +560,7 @@ pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dy
     } else {
         None
     };
+    let ways: Vec<Vec<(usize, String)>> = ids.iter().map(|id| timeline.as_ref().filter(|_| ids.len() > 1).map_or(Vec::new(), |t| crate::replay::split_candidates(t, id))).collect();
     let mut taken = vec![false; imported.len()];
     let mut lines = Vec::new();
     let mut rebuilt: Vec<(Rebuilt, Vec<Copy>)> = Vec::new();
@@ -623,7 +652,7 @@ pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dy
                 continue;
             }
         };
-        match one_body(&part, &tsv, &specs, &alone, alone_skin, PLACEHOLDER, timeline.as_ref(), ev, cancelled) {
+        match one_body(&part, &tsv, &specs, &alone, alone_skin, PLACEHOLDER, timeline.as_ref().filter(|_| ids.len() == 1 || !ways[k].is_empty()), &ways[k], ev, cancelled) {
             Ok(r) => {
                 for c in &copies {
                     let how = match r.replayed {

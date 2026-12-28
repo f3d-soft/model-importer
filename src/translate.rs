@@ -1234,6 +1234,18 @@ impl Translator {
                 }
                 self.push(f, &p["name"]);
             }
+            "solid.split_body" => {
+                // (cut by planes and one piece kept: the file holds a plain plane beside them)
+                let planes: Vec<Value> = p["trim_planes"].as_array().ok_or_else(bad)?.iter().map(sketch_plane).collect::<Result<_, _>>()?;
+                if planes.is_empty() || p["trim_piece"]["sides"].as_array().is_none_or(|s| s.len() != planes.len()) {
+                    return Err(bad());
+                }
+                f.insert("type".into(), json!("split"));
+                f.insert("body".into(), p["body"].clone());
+                f.insert("plane".into(), json!({"type": "origin", "name": "XY"}));
+                f.insert("plane_trim".into(), json!({"planes": planes, "keep_piece": p["trim_piece"]}));
+                self.push(f, &p["name"]);
+            }
             "solid.move" => {
                 // a rigid placement (a 3x4 matrix, rows): rotation about the origin, then a move
                 // (or the move alone)
