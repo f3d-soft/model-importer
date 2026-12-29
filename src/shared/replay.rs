@@ -1006,6 +1006,23 @@ fn curve_cmd(e: &Value, r: fn(f64) -> f64) -> Result<Value, String> {
             let m = v["major"].as_array().ok_or("an ellipse without its axis")?;
             let r = v["radii"].as_array().ok_or("an ellipse without radii")?;
             let (mx, my, ra, rb) = (m[0].as_f64().unwrap_or(1.0), m[1].as_f64().unwrap_or(0.0), r[0].as_f64().unwrap_or(0.0), r[1].as_f64().unwrap_or(0.0));
+            // (part of one: SolidCraft has no such curve, but a rational spline is it exactly)
+            if let Some((t0, t1)) = part_of_ellipse(v) {
+                let n = ((t1 - t0) / std::f64::consts::FRAC_PI_2 - 1e-9).ceil().max(1.0) as usize;
+                let half = (t1 - t0) / n as f64 / 2.0;
+                let at = |t: f64, k: f64| {
+                    let (a, b) = (ra * t.cos() / k, rb * t.sin() / k);
+                    [r6(c[0] + a * mx - b * my), r6(c[1] + a * my + b * mx)]
+                };
+                let (mut pts, mut w, mut knots) = (vec![at(t0, 1.0)], vec![1.0], vec![0.0; 3]);
+                for i in 0..n {
+                    let t = t0 + half * (2 * i + 1) as f64;
+                    pts.extend([at(t, half.cos()), at(t + half, 1.0)]);
+                    w.extend([half.cos(), 1.0]);
+                    knots.extend(vec![(i + 1) as f64; if i + 1 == n { 3 } else { 2 }]);
+                }
+                return Ok(json!({"command": "sketch.spline.control_knots", "params": {"points": pts, "degree": 2, "knots": knots, "weights": w}}));
+            }
             Ok(json!({"command": "sketch.ellipse", "params": {"center": [r6(c[0]), r6(c[1])], "major": [r6(c[0] + mx * ra), r6(c[1] + my * ra)], "minor_radius": r6(rb), "axes": false}}))
         }
         other => Err(format!("a sketch {other} the replay can't draw yet")),
@@ -4285,9 +4302,48 @@ pub fn split_half(cadir: &Value) -> Option<(String, [f64; 6])> {
 
 type P2 = [f64; 2];
 
+/// Where part of an ellipse starts and ends, in its own angle; None for a whole one.
+fn part_of_ellipse(v: &Value) -> Option<(f64, f64)> {
+    let tau = 2.0 * std::f64::consts::PI;
+    let (a, mut b) = (v["range"][0].as_f64()?, v["range"][1].as_f64()?);
+    if b < a {
+        b += tau;
+    }
+    (b - a > 1e-6 && b - a < tau - 1e-6).then_some((a, b))
+}
+
+/// A replay's own ellipse or spline command as points along it.
+pub(crate) fn drawn_points(command: &str, p: &Value) -> Option<Vec<P2>> {
+    let xy = |q: &Value| Some([q[0].as_f64()?, q[1].as_f64()?]);
+    let named = |q: &Value| json!({"u": q[0], "v": q[1]});
+    let g = match command {
+        "sketch.ellipse" => {
+            let (c, m) = (xy(&p["center"])?, xy(&p["major"])?);
+            let ra = (m[0] - c[0]).hypot(m[1] - c[1]);
+            json!({"kind": "ellipse", "value": {"center": named(&p["center"]), "major": [(m[0] - c[0]) / ra, (m[1] - c[1]) / ra], "radii": [ra, p["minor_radius"]]}})
+        }
+        "sketch.spline.control_knots" => {
+            let poles = match p["weights"].as_array() {
+                Some(w) => json!({"kind": "rational", "points": p["points"].as_array()?.iter().zip(w).map(|(q, w)| json!({"point": named(q), "weight": w})).collect::<Vec<_>>()}),
+                None => json!({"kind": "polynomial", "points": p["points"].as_array()?.iter().map(named).collect::<Vec<_>>()}),
+            };
+            json!({"kind": "nurbs", "value": {"degree": p["degree"], "knots": p["knots"], "poles": poles}})
+        }
+        _ => return None,
+    };
+    let (mut pts, closed) = polyline_of(&g)?;
+    if closed {
+        pts.push(pts[0]);
+    }
+    Some(pts)
+}
+
 /// A sketch curve as a polyline, and whether it closes on itself (None: a kind not sampled).
 fn polyline(e: &Value) -> Option<(Vec<P2>, bool)> {
-    let def = curve_of(e);
+    polyline_of(curve_of(e))
+}
+
+fn polyline_of(def: &Value) -> Option<(Vec<P2>, bool)> {
     let v = &def["value"];
     let tau = 2.0 * std::f64::consts::PI;
     match def["kind"].as_str()? {
@@ -4317,6 +4373,14 @@ fn polyline(e: &Value) -> Option<(Vec<P2>, bool)> {
             let m = v["major"].as_array()?;
             let r = v["radii"].as_array()?;
             let (mx, my, ra, rb) = (m[0].as_f64()?, m[1].as_f64()?, r[0].as_f64()?, r[1].as_f64()?);
+            if let Some((t0, t1)) = part_of_ellipse(v) {
+                let n = (((t1 - t0) / tau * 1440.0).ceil() as usize).max(8);
+                return Some(((0..=n).map(|i| {
+                    let t = t0 + (t1 - t0) * i as f64 / n as f64;
+                    let (a, b) = (ra * t.cos(), rb * t.sin());
+                    [c[0] + a * mx - b * my, c[1] + a * my + b * mx]
+                }).collect(), false));
+            }
             let n = 1440;
             Some(((0..n).map(|i| {
                 let t = tau * i as f64 / n as f64;

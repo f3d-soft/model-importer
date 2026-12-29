@@ -21,6 +21,8 @@ pub mod brep;
 #[path = "shared/hull.rs"]
 #[allow(dead_code, clippy::all)]
 mod hull;
+#[path = "shared/lemon.rs"]
+mod lemon;
 #[path = "shared/recognise.rs"]
 #[allow(dead_code, clippy::all)]
 pub mod recognise;
@@ -144,6 +146,8 @@ pub fn import(name: &str, bytes: Vec<u8>, ev: Option<&mut dyn rebuild::Eval>, pr
     }
     progress(0.2, "Writing its geometry");
     let step = rename_parts(doc.step()?, &names);
+    // (a dome on the inside of its torus, which SolidCraft would take for the outer skin)
+    let step = lemon::told(&step).unwrap_or(step);
     // (a body cadmpeg could give no name takes the name Fusion shows for the design's
     // component, or the file's where Fusion keeps none, as the app names it)
     let step = match replay::design_name(&doc.native_json(), &stem(name)) {

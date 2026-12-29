@@ -198,6 +198,8 @@ pub fn load_text(text: &str, tsv_text: &str, samples: Option<&Value>) -> Result<
                         _ => Surf::Other("elliptic cone".into()),
                     }
                 }
+                // (one so straight it is a cylinder, as SolidCraft writes some)
+                (Some(o), Some(a), Some(r), Some(half)) if half.abs() < 1e-7 && norm(o) < 1e4 => Surf::Cyl { o, a: unit(a), r },
                 (Some(o), Some(a), Some(r), Some(half)) => Surf::Cone { o, a: unit(a), r, half },
                 _ => Surf::Other("cone".into()),
             },

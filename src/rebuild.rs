@@ -583,6 +583,7 @@ pub fn rebuild(doc: &Doc, base: &Value, blobs: &[(String, Vec<u8>)], ev: &mut dy
         } else {
             (|| -> Result<(Body, Option<Skin>), String> {
             let step = part.step()?;
+            let step = crate::lemon::told(&step).unwrap_or(step);
             let blob = crate::container::step_blob(&step);
             let d = crate::container::design(&crate::import_design("part", &blob), &[(blob, step)])?;
             match bodies_of(&ev.measure(&d)?).as_slice() {
